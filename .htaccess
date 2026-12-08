@@ -1,0 +1,9 @@
+<ifmodule mod_rewrite.c>
+rewriteengine on
+rewritebase /
+directoryindex index.php
+rewriterule ^index.php$ - [l]
+rewritecond %{request_filename} !-f
+rewritecond %{request_filename} !-d
+rewriterule . /index.php [l]
+</ifmodule>
