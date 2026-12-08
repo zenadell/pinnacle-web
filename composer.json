@@ -11,7 +11,6 @@
         "php": "^8.1",
         "authorizenet/authorizenet": "^2.0",
         "aws/aws-sdk-php": "*",
-        "cinetpay/cinetpay-php": "^1.9",
         "coingate/coingate-php": "^4.1",
         "doctrine/dbal": "^3.6",
         "flutterwavedev/flutterwave-v3": "^1.0",
