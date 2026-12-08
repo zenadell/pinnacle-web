@@ -20,8 +20,8 @@ RUN composer install \
 
 COPY . .
 
-RUN mkdir -p storage/framework/cache storage/framework/sessions \
-    storage/framework/views bootstrap/cache \
+RUN mkdir -p storage/framework/cache/data storage/framework/sessions \
+    storage/framework/views storage/logs bootstrap/cache \
     && composer dump-autoload --no-dev --classmap-authoritative
 
 FROM base AS runtime

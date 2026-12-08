@@ -1,9 +1,11 @@
 .git
+.DS_Store
 .env
 .env.*
 !.env.example
 database/*.sql
 database/*.sql.gz
+main_web.zip
 node_modules
 tests
 vendor
