@@ -46,3 +46,7 @@ services:
         value: database
       - key: FILESYSTEM_DISK
         value: local
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_INITIAL_PASSWORD
+        sync: false

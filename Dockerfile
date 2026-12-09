@@ -31,4 +31,4 @@ ENV PORT=10000 \
 
 USER www-data
 
-CMD ["frankenphp", "run", "--config", "/etc/frankenphp/Caddyfile"]
+CMD ["sh", "-c", "set -e; if [ -n \"${ADMIN_INITIAL_PASSWORD:-}\" ]; then php artisan admin:bootstrap; fi; exec frankenphp run --config /etc/frankenphp/Caddyfile"]
