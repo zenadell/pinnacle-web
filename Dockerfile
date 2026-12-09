@@ -5,28 +5,18 @@ RUN cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini" \
 
 WORKDIR /app
 
-FROM base AS dependencies
-
-COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
-COPY composer.json composer.lock ./
-
-RUN composer install \
-    --no-dev \
-    --no-interaction \
-    --no-progress \
-    --no-scripts \
-    --optimize-autoloader \
-    --prefer-dist
-
+FROM base AS application
 COPY . .
 
-RUN mkdir -p storage/framework/cache/data storage/framework/sessions \
+RUN tar -xzf vendor-local.tar.gz -C /app \
+    && rm vendor-local.tar.gz \
+    && mkdir -p storage/framework/cache/data storage/framework/sessions \
     storage/framework/views storage/logs bootstrap/cache \
-    && composer dump-autoload --no-dev --classmap-authoritative
+    && chown -R www-data:www-data /app
 
 FROM base AS runtime
 
-COPY --from=dependencies --chown=www-data:www-data /app /app
+COPY --from=application --chown=www-data:www-data /app /app
 COPY --chown=www-data:www-data Caddyfile /etc/frankenphp/Caddyfile
 
 RUN setcap -r /usr/local/bin/frankenphp \
