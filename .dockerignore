@@ -8,7 +8,7 @@ database/*.sql.gz
 main_web.zip
 node_modules
 tests
-# Composer dependencies are shipped from the local package in vendor-local.tar.gz.
+# Local Composer dependencies and DB-referenced public images are shipped in archives.
 vendor
 storage/logs/*
 storage/framework/cache/data/*

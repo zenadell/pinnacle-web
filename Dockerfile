@@ -10,6 +10,8 @@ COPY . .
 
 RUN tar -xzf vendor-local.tar.gz -C /app \
     && rm vendor-local.tar.gz \
+    && tar -xzf site-public-media.tar.gz -C /app \
+    && rm site-public-media.tar.gz \
     && mkdir -p storage/framework/cache/data storage/framework/sessions \
     storage/framework/views storage/logs bootstrap/cache \
     && chown -R www-data:www-data /app
