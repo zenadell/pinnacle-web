@@ -8,6 +8,9 @@ use App\Models\PayoutMethod;
 trait PayoutValidationCheck {
     public function checkAmountValidate($amount, $selectedCurrency, $selectedPayoutMethod)
     {
+        if (!is_numeric($amount) || !is_finite((float) $amount) || (float) $amount <= 0) {
+            return ['status' => false, 'message' => 'Enter a valid payout amount.'];
+        }
 
         $selectedPayoutMethod = PayoutMethod::where('id', $selectedPayoutMethod)->where('is_active', 1)->first();
 
@@ -32,8 +35,12 @@ trait PayoutValidationCheck {
                     $currencyInfo = collect($payoutCurrencies)->where('currency_symbol', $selectedPayCurrency)->first();
                 }
             } else {
-                return null;
+                return ['status' => false, 'message' => 'This payout method is temporarily unavailable. Please contact support.'];
             }
+        }
+
+        if (empty($currencyInfo) || !is_numeric($currencyInfo->conversion_rate ?? null) || (float) $currencyInfo->conversion_rate <= 0) {
+            return ['status' => false, 'message' => 'This payout currency is temporarily unavailable. Please choose another currency.'];
         }
 
         $currencyType = $selectedPayoutMethod->currency_type;

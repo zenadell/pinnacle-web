@@ -24,6 +24,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
@@ -262,8 +263,8 @@ class HomeController extends Controller
             $user->save();
             return back()->with('success', 'Updated Successfully.');
         } catch (\Exception $exception) {
-            dd($exception->getMessage());
-            return back()->with('error', $exception->getMessage());
+            Log::error('Profile update failed.', ['exception' => $exception::class]);
+            return back()->with('error', 'We could not save your profile changes. Please try again later.');
         }
     }
 
@@ -360,8 +361,8 @@ class HomeController extends Controller
     public function moneyTransferConfirm(Request $request)
     {
         $this->validate($request, [
-            'email' => 'required',
-            'amount' => 'required',
+            'email' => 'required|email',
+            'amount' => 'required|numeric|gt:0',
             'wallet_type' => ['required', Rule::in(['balance', 'interest_balance'])],
             'password' => 'required'
         ], [
@@ -398,104 +399,112 @@ class HomeController extends Controller
             return back()->withInput();
         }
 
-        $transferCharge = ($request->amount * $basic->transfer_charge) / 100;
-
+        $transferAmount = round((float) $request->amount, 2);
+        $transferCharge = ($transferAmount * $basic->transfer_charge) / 100;
         $user = Auth::user();
         $wallet_type = $request->wallet_type;
-        if ($user[$wallet_type] >= ($request->amount + $transferCharge)) {
-
-            if (Hash::check($request->password, $user->password)) {
-
-
-                $sendMoneyCheck = MoneyTransfer::where('sender_id', $user->id)->where('receiver_id', $receiver->id)->latest()->first();
-
-                if (isset($sendMoneyCheck) && Carbon::parse($sendMoneyCheck->send_at) > Carbon::now()) {
-
-                    $time = Carbon::parse($sendMoneyCheck->send_at);
-                    $delay = $time->diffInSeconds(Carbon::now());
-                    $delay = gmdate('i:s', $delay);
-
-                    session()->flash('error', 'You can send money to this user after  delay ' . $delay . ' minutes');
-                    return back()->withInput();
-                } else {
-
-                    $user[$wallet_type] = round(($user[$wallet_type] - ($transferCharge + $request->amount)), 2);
-                    $user->save();
-
-                    $receiver[$wallet_type] += round($request->amount, 2);
-                    $receiver->save();
-
-
-                    $sendTaka = new MoneyTransfer();
-                    $sendTaka->sender_id = $user->id;
-                    $sendTaka->receiver_id = $receiver->id;
-                    $sendTaka->amount = round($request->amount, 2);
-                    $sendTaka->charge = $transferCharge;
-                    $sendTaka->send_at = Carbon::parse()->addMinutes(1);
-                    $sendTaka->save();
-
-                    $transaction = new Transaction();
-                    $transaction->user_id = $user->id;
-                    $transaction->amount = round($request->amount, 2);
-                    $transaction->charge = $transferCharge;
-                    $transaction->trx_type = '-';
-                    $transaction->balance_type = $wallet_type;
-                    $transaction->remarks = 'Balance Transfer to  ' . $receiver->email;
-                    $transaction->trx_id = $sendTaka->trx;
-                    $transaction->final_balance = $user[$wallet_type];
-                    $transaction->save();
-
-
-                    $currentDate = dateTime(Carbon::now());
-                    $msg = [
-                        'send_user' => $user->fullname,
-                        'to_user' => $receiver->fullname,
-                        'amount' => currencyPosition($request->amount),
-                    ];
-                    $actionAdmin = [
-                        "name" => $user->firstname . ' ' . $user->lastname,
-                        "image" => getFile($user->image_driver, $user->image),
-                        "link" => route('admin.transaction'),
-                        "icon" => "fas fa-ticket-alt text-white"
-                    ];
-
-                    $userAction = [
-                        "link" => route('user.dashboard'),
-                        "icon" => "fa fa-money-bill-alt text-white"
-                    ];
-
-                    //sender
-                    $this->userPushNotification($user, 'SENDER_NOTIFY_BALANCE_TRANSFER', $msg, $userAction);
-                    $this->userFirebasePushNotification($user, 'SENDER_NOTIFY_BALANCE_TRANSFER', $msg, route('user.dashboard'));
-                    $this->sendMailSms($user, 'SENDER_NOTIFY_BALANCE_TRANSFER', $msg);
-
-                    //receiver
-                    $this->userPushNotification($receiver, 'RECEIVER_NOTIFY_BALANCE_TRANSFER', $msg, $userAction);
-                    $this->userFirebasePushNotification($receiver, 'RECEIVER_NOTIFY_BALANCE_TRANSFER', $msg, route('user.dashboard'));
-                    $this->sendMailSms($receiver, 'RECEIVER_NOTIFY_BALANCE_TRANSFER', $msg);
-
-                    $this->adminPushNotification('ADMIN_NOTIFY_BALANCE_TRANSFER', $msg, $actionAdmin);
-                    $this->adminFirebasePushNotification('ADMIN_NOTIFY_BALANCE_TRANSFER', $msg, route('admin.transaction'));
-
-                    $this->adminMail('ADMIN_NOTIFY_BALANCE_TRANSFER', [
-                        'send_user' => $user->fullname,
-                        'to_user' => $receiver->fullname,
-                        'amount' => currencyPosition($request->amount),
-                        'date' => $currentDate
-                    ]);
-
-
-                    session()->flash('success', 'Balance Transfer  has been Successful');
-                    return redirect()->route('user.money-transfer');
-                }
-            } else {
-                session()->flash('error', 'Password Do Not Match!');
-                return back()->withInput();
-            }
-        } else {
-            session()->flash('error', 'Insufficient Balance!');
-            return back()->withInput();
+        if (!Hash::check($request->password, $user->password)) {
+            return back()->withInput()->with('error', 'Password does not match.');
         }
+
+        try {
+            [$sender, $recipient, $sendTaka] = DB::transaction(function () use ($user, $receiver, $wallet_type, $transferAmount, $transferCharge) {
+                $lockedUsers = User::whereIn('id', [$user->id, $receiver->id])
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+                $sender = $lockedUsers->get($user->id);
+                $recipient = $lockedUsers->get($receiver->id);
+
+                if (!$sender || !$recipient || (int) $recipient->status === 0) {
+                    throw new \DomainException('The recipient account is unavailable.');
+                }
+
+                if ((float) $sender->{$wallet_type} < $transferAmount + $transferCharge) {
+                    throw new \DomainException('Insufficient balance.');
+                }
+
+                $recentTransfer = MoneyTransfer::where('sender_id', $sender->id)
+                    ->where('receiver_id', $recipient->id)
+                    ->latest()
+                    ->first();
+
+                if ($recentTransfer && Carbon::parse($recentTransfer->send_at)->isFuture()) {
+                    $seconds = Carbon::now()->diffInSeconds(Carbon::parse($recentTransfer->send_at));
+                    throw new \DomainException('Please wait ' . gmdate('i:s', $seconds) . ' before sending another transfer to this user.');
+                }
+
+                $sender->{$wallet_type} = round((float) $sender->{$wallet_type} - ($transferCharge + $transferAmount), 2);
+                $recipient->{$wallet_type} = round((float) $recipient->{$wallet_type} + $transferAmount, 2);
+                $sender->save();
+                $recipient->save();
+
+                $transfer = new MoneyTransfer();
+                $transfer->sender_id = $sender->id;
+                $transfer->receiver_id = $recipient->id;
+                $transfer->amount = $transferAmount;
+                $transfer->charge = $transferCharge;
+                $transfer->send_at = Carbon::now()->addMinute();
+                $transfer->save();
+
+                $transaction = new Transaction();
+                $transaction->user_id = $sender->id;
+                $transaction->amount = $transferAmount;
+                $transaction->charge = $transferCharge;
+                $transaction->trx_type = '-';
+                $transaction->balance_type = $wallet_type;
+                $transaction->remarks = 'Balance Transfer to ' . $recipient->email;
+                $transaction->trx_id = $transfer->trx;
+                $transaction->final_balance = $sender->{$wallet_type};
+                $transaction->save();
+
+                return [$sender, $recipient, $transfer];
+            }, 3);
+        } catch (\DomainException $exception) {
+            return back()->withInput()->with('error', $exception->getMessage());
+        } catch (\Throwable $exception) {
+            Log::error('Balance transfer could not be completed.', ['exception' => $exception::class]);
+            return back()->withInput()->with('error', 'We could not confirm this transfer. Check your transaction history before trying again.');
+        }
+
+        try {
+            $currentDate = dateTime(Carbon::now());
+            $msg = [
+                'send_user' => $sender->fullname,
+                'to_user' => $recipient->fullname,
+                'amount' => currencyPosition($transferAmount),
+            ];
+            $actionAdmin = [
+                'name' => $sender->firstname . ' ' . $sender->lastname,
+                'image' => getFile($sender->image_driver, $sender->image),
+                'link' => route('admin.transaction'),
+                'icon' => 'fas fa-ticket-alt text-white',
+            ];
+            $userAction = [
+                'link' => route('user.dashboard'),
+                'icon' => 'fa fa-money-bill-alt text-white',
+            ];
+
+            $this->userPushNotification($sender, 'SENDER_NOTIFY_BALANCE_TRANSFER', $msg, $userAction);
+            $this->userFirebasePushNotification($sender, 'SENDER_NOTIFY_BALANCE_TRANSFER', $msg, route('user.dashboard'));
+            $this->sendMailSms($sender, 'SENDER_NOTIFY_BALANCE_TRANSFER', $msg);
+            $this->userPushNotification($recipient, 'RECEIVER_NOTIFY_BALANCE_TRANSFER', $msg, $userAction);
+            $this->userFirebasePushNotification($recipient, 'RECEIVER_NOTIFY_BALANCE_TRANSFER', $msg, route('user.dashboard'));
+            $this->sendMailSms($recipient, 'RECEIVER_NOTIFY_BALANCE_TRANSFER', $msg);
+            $this->adminPushNotification('ADMIN_NOTIFY_BALANCE_TRANSFER', $msg, $actionAdmin);
+            $this->adminFirebasePushNotification('ADMIN_NOTIFY_BALANCE_TRANSFER', $msg, route('admin.transaction'));
+            $this->adminMail('ADMIN_NOTIFY_BALANCE_TRANSFER', [
+                'send_user' => $sender->fullname,
+                'to_user' => $recipient->fullname,
+                'amount' => currencyPosition($transferAmount),
+                'date' => $currentDate,
+            ]);
+        } catch (\Throwable $exception) {
+            Log::warning('Balance transfer notifications could not be sent.', ['exception' => $exception::class]);
+        }
+
+        return redirect()->route('user.money-transfer')->with('success', 'Balance transfer completed successfully.');
     }
 
     public function transaction(Request $request)
@@ -547,21 +556,35 @@ class HomeController extends Controller
         if (!$investment) {
             abort(404);
         }
-        $terminate_charge = basicControl()->terminate_charge;
-        $user = $investment->user;
-        $amount = $investment->amount;
-        $charge = ($amount * $terminate_charge) / 100;
-        if ($user->balance < $terminate_charge) {
-            return back()->with('error', 'Insufficient Balance!');
-        } else {
-            $user->balance -= $charge;
-            $user->save();
-        }
+        try {
+            [$investment, $user] = DB::transaction(function () use ($investment) {
+                $lockedInvestment = Investment::whereKey($investment->id)->lockForUpdate()->firstOrFail();
+                if ((int) $lockedInvestment->status !== 1) {
+                    throw new \DomainException('This investment is no longer active.');
+                }
 
-        $investment->status = 2;
-        $investment->save();
-        $user->balance += $amount;
-        $user->save();
+                $user = User::whereKey($lockedInvestment->user_id)->lockForUpdate()->firstOrFail();
+                $charge = ((float) $lockedInvestment->amount * (float) basicControl()->terminate_charge) / 100;
+                if ((float) $user->balance < $charge) {
+                    throw new \DomainException('Insufficient balance to pay the termination charge.');
+                }
+
+                $user->balance = (float) $user->balance - $charge + (float) $lockedInvestment->amount;
+                $user->save();
+                $lockedInvestment->status = 2;
+                $lockedInvestment->save();
+
+                return [$lockedInvestment->fresh('plan'), $user->fresh()];
+            }, 3);
+        } catch (\DomainException $exception) {
+            return back()->with('error', $exception->getMessage());
+        } catch (\Throwable $exception) {
+            Log::error('Investment termination could not be completed.', [
+                'investment_id' => $investment->id,
+                'exception' => $exception::class,
+            ]);
+            return back()->with('error', 'We could not confirm this change. Check your investment history before trying again.');
+        }
         $msg = [
             'plan_name' => optional($investment->plan)->name,
             'amount' => $investment->amount,
@@ -570,9 +593,13 @@ class HomeController extends Controller
             "link" => route('user.invest-history'),
             "icon" => "fa fa-money-bill-alt text-white"
         ];
-        $this->userPushNotification($user, 'TERMINATE_INVESTMENT', $msg, $action);
-        $this->userFirebasePushNotification($user, 'TERMINATE_INVESTMENT', $msg, route('user.invest-history'));
-        $this->sendMailSms($user, 'TERMINATE_INVESTMENT', $msg);
+        try {
+            $this->userPushNotification($user, 'TERMINATE_INVESTMENT', $msg, $action);
+            $this->userFirebasePushNotification($user, 'TERMINATE_INVESTMENT', $msg, route('user.invest-history'));
+            $this->sendMailSms($user, 'TERMINATE_INVESTMENT', $msg);
+        } catch (\Throwable $exception) {
+            Log::warning('Investment termination notification failed.', ['exception' => $exception::class]);
+        }
         return back()->with('success', 'Investment has been Terminated');
     }
 
@@ -628,8 +655,8 @@ class HomeController extends Controller
     public function purchasePlan(Request $request)
     {
         $this->validate($request, [
-            'balance_type' => 'required',
-            'amount' => 'required|numeric',
+            'balance_type' => 'required|in:balance,interest_balance,checkout',
+            'amount' => 'required|numeric|gt:0',
             'plan_id' => 'required',
         ]);
 
@@ -639,13 +666,11 @@ class HomeController extends Controller
             return back()->with('error', 'Invalid Plan Request');
         }
         $timeManage = ManageTime::where('time', $plan->schedule)->first();
-
-        $balance_type = $request->balance_type;
-        if (!in_array($balance_type, ['balance', 'interest_balance', 'checkout'])) {
-            return back()->with('error', 'Invalid Wallet Type');
+        if (!$timeManage) {
+            return back()->with('error', 'This investment plan is temporarily unavailable. Please try again later.');
         }
 
-
+        $balance_type = $request->balance_type;
         $amount = $request->amount;
         $basic = basicControl();
         if ($plan->fixed_amount == '0' && $amount < $plan->minimum_amount) {
@@ -662,10 +687,6 @@ class HomeController extends Controller
             return redirect()->route('user.payment');
         }
 
-        if ($amount > $user->{$balance_type}) {
-            return back()->with('error', 'Insufficient Balance');
-        }
-
         $throttleKey = 'purchase-plan:' . $user->id;
         // Check if the user has hit the throttle limit
         if (RateLimiter::tooManyAttempts($throttleKey, 1)) {  // Adjust '5' to desired max attempts
@@ -676,64 +697,68 @@ class HomeController extends Controller
 
 
         try {
-            $new_balance = getAmount($user->{$balance_type} - $amount);
-            $user->{$balance_type} = $new_balance;
-            $user->total_invest += $request->amount;
-            $user->save();
+            [$user, $invest] = DB::transaction(function () use ($user, $plan, $timeManage, $balance_type, $amount) {
+                $lockedUser = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+                if ((float) $lockedUser->{$balance_type} < $amount) {
+                    throw new \DomainException('Insufficient balance.');
+                }
 
+                $profit = ($plan->profit_type == 1) ? ($amount * $plan->profit) / 100 : $plan->profit;
+                $maturity = ($plan->is_lifetime == 1) ? '-1' : $plan->repeatable;
+                $invest = BasicService::makeInvest($lockedUser, $plan, $amount, $profit, $maturity, $timeManage);
+                if (!$invest) {
+                    throw new \RuntimeException('The investment could not be created.');
+                }
 
-            $profit = ($plan->profit_type == 1) ? ($amount * $plan->profit) / 100 : $plan->profit;
-            $maturity = ($plan->is_lifetime == 1) ? '-1' : $plan->repeatable;
+                $lockedUser->{$balance_type} = getAmount($lockedUser->{$balance_type} - $amount);
+                $lockedUser->total_invest += $amount;
+                $lockedUser->save();
 
-            //// For Fixed Plan
-            if ($plan->fixed_amount != 0 && ($plan->fixed_amount == $amount)) {
-                $invest = BasicService::makeInvest($user, $plan, $amount, $profit, $maturity, $timeManage);
-            } elseif ($plan->fixed_amount == 0) {
-                $invest = BasicService::makeInvest($user, $plan, $amount, $profit, $maturity, $timeManage);
-            }
-            $trx = null;
-            if (isset($invest) && $invest) {
-                $trx = $invest->trx;
-                $remarks = 'Invested On ' . $plan->name;
-                $transaction = BasicService::makeTransaction($user, $amount, 0, '-', $balance_type, $trx, $remarks);
+                $transaction = BasicService::makeTransaction($lockedUser, $amount, 0, '-', $balance_type, $invest->trx, 'Invested On ' . $plan->name);
                 $invest->transactional()->save($transaction);
-            }
 
+                return [$lockedUser->fresh(), $invest];
+            }, 3);
+        } catch (\DomainException $exception) {
+            return back()->with('error', $exception->getMessage());
+        } catch (\Throwable $exception) {
+            Log::error('Investment purchase could not be completed.', [
+                'user_id' => $user->id,
+                'plan_id' => $plan->id,
+                'exception' => $exception::class,
+            ]);
+            return back()->with('error', 'We could not confirm this investment. Check your investment history before trying again.');
+        }
+
+        try {
             if ($basic->investment_commission == 1) {
-                $type = 'invest';
-                DistributeBonus::dispatch($user, $request->amount, $type);
+                DistributeBonus::dispatch($user, $amount, 'invest');
             }
 
             $msg = [
                 'username' => $user->username,
                 'amount' => currencyPosition($amount),
                 'currency' => $basic->currency_symbol,
-                'plan_name' => $plan->name
+                'plan_name' => $plan->name,
             ];
-
             $actionAdmin = [
-                "name" => $user->firstname . ' ' . $user->lastname,
-                "image" => getFile($user->image_driver, $user->image),
-                "link" => "#",
-                "icon" => "fas fa-ticket-alt text-white"
+                'name' => $user->firstname . ' ' . $user->lastname,
+                'image' => getFile($user->image_driver, $user->image),
+                'link' => '#',
+                'icon' => 'fas fa-ticket-alt text-white',
             ];
-            $userAction = [
-                "link" => route('user.invest-history'),
-                "icon" => "fa fa-money-bill-alt "
-            ];
+            $userAction = ['link' => route('user.invest-history'), 'icon' => 'fa fa-money-bill-alt'];
             $this->adminMail('PLAN_PURCHASE_NOTIFY_TO_ADMIN', $msg);
             $this->adminPushNotification('PLAN_PURCHASE_NOTIFY_TO_ADMIN', $msg, $actionAdmin);
             $this->adminFirebasePushNotification('PLAN_PURCHASE_NOTIFY_TO_ADMIN', $msg, '#');
-
             $this->userPushNotification($user, 'PLAN_PURCHASE_NOTIFY_TO_USER', $msg, $userAction);
             $this->userFirebasePushNotification($user, 'PLAN_PURCHASE_NOTIFY_TO_USER', $msg, route('user.invest-history'));
-
             $this->sendMailSms($user, 'PLAN_PURCHASE_NOTIFY_TO_USER', $msg);
-
-            return back()->with('success', 'Plan has been Purchased Successfully');
-        } catch (\Exception $exception) {
-            return back()->with('error', $exception->getMessage());
+        } catch (\Throwable $exception) {
+            Log::warning('Investment purchase notifications failed.', ['exception' => $exception::class]);
         }
+
+        return back()->with('success', 'Plan has been Purchased Successfully');
     }
 
 

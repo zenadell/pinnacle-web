@@ -7,9 +7,12 @@ use App\Http\Controllers\Controller;
 use App\Models\Payout;
 use App\Models\PayoutMethod;
 use App\Models\Transaction;
+use App\Models\User;
 use App\Traits\Notify;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
 use Maatwebsite\Excel\Facades\Excel;
 use Yajra\DataTables\Facades\DataTables;
@@ -226,56 +229,63 @@ class PayoutLogController extends Controller
 
 
         if ($request->status == 3) {
+            if (optional($payout->payoutMethod)->is_automatic == 1 && $payout->response_id) {
+                return back()->with('warning', 'The provider is already processing this withdrawal. Confirm its status with the provider before changing it.');
+            }
             $this->cancelPayout($request->id, $request->feedback);
             return back()->with('success', "Payment Rejected.");
         }
 
         if (optional($payout->payoutMethod)->is_automatic == 1) {
             $methodObj = 'App\\Services\\Payout\\' . optional($payout->payoutMethod)->code . '\\Card';
-            $data = $methodObj::payouts($payout);
-
-            if (!$data) {
-                return back()->with('alert', 'Method not available or unknown errors occur');
+            if (!class_exists($methodObj)) {
+                return back()->with('error', 'The payout provider is unavailable. The withdrawal remains pending.');
             }
 
-            if ($data['status'] == 'error') {
-                $payout->feedback = $request->feedback;
-                $payout->last_error = $data['data'];
-                $payout->status = 3;
-                $payout->save();
-                return back()->with('error', $data['data']);
+            try {
+                $data = $methodObj::payouts($payout);
+            } catch (\Throwable $exception) {
+                Log::error('Admin payout provider did not confirm a withdrawal.', [
+                    'payout_id' => $payout->id,
+                    'exception' => $exception::class,
+                ]);
+                return back()->with('warning', 'The provider did not confirm this withdrawal. It remains pending for review.');
+            }
+
+            if (!is_array($data) || !isset($data['status'])) {
+                return back()->with('warning', 'The provider did not confirm this withdrawal. It remains pending for review.');
+            }
+
+            if ($data['status'] === 'error') {
+                try {
+                    $this->cancelPayout($payout->id, $data['data'] ?? 'Provider rejected the payout.');
+                    return back()->with('error', 'The provider rejected this withdrawal. The reserved balance has been returned.');
+                } catch (\Throwable $exception) {
+                    Log::critical('Admin payout rejection could not be refunded.', [
+                        'payout_id' => $payout->id,
+                        'exception' => $exception::class,
+                    ]);
+                    return back()->with('warning', 'This withdrawal needs support review. Do not retry it yet.');
+                }
+            }
+
+            if ($data['status'] !== 'success') {
+                return back()->with('warning', 'The provider did not confirm this withdrawal. It remains pending for review.');
             }
         }
 
         if (optional($payout->payoutMethod)->is_automatic == 0) {
-            $payout->feedback = $request->feedback;
-            $transaction = new Transaction();
-            $transaction->user_id = $payout->user_id;
-            $transaction->amount = $payout->amount_in_base_currency;
-
-            $transaction->charge = $payout->charge_in_base_currency;
-            $transaction->trx_type = '-';
-            $transaction->trx_id = $payout->trx_id;
-            $transaction->remarks = 'Withdraw ' . optional($payout->payoutMethod)->name;
-            $payout->transactional()->save($transaction);
-            $payout->status = 2;
-            $payout->save();
+            $payout = $this->recordPayoutApproval($payout->id, $request->feedback);
             $this->userNotify($payout);
 
         } else {
             if (optional($payout->payoutMethod)->code == 'coinbase' || optional($payout->payoutMethod)->code == 'perfectmoney') {
-                $payout->feedback = $request->note;
-                $transaction = new Transaction();
-                $transaction->user_id = $payout->user_id;
-                $transaction->amount = $payout->amount_in_base_currency;
-                $transaction->charge = $payout->charge_in_base_currency;
-                $transaction->trx_type = '-';
-                $transaction->trx_id = $payout->trx_id;
-                $transaction->remarks = 'Withdraw ' . optional($payout->payoutMethod)->name;
-                $payout->transactional()->save($transaction);
-                $payout->status = 2;
-                $payout->save();
+                $payout = $this->recordPayoutApproval($payout->id, $request->note);
+                $this->userNotify($payout);
             } else {
+                if (empty($data['response_id'])) {
+                    return back()->with('warning', 'The provider accepted the withdrawal but returned no tracking ID. It remains pending for review.');
+                }
                 $payout->note = $request->feedback;
                 $payout->response_id = $data['response_id'];
                 $payout->save();
@@ -289,62 +299,77 @@ class PayoutLogController extends Controller
     {
         if ($request->strIds == null) {
             return response()->json(['error' => 'You do not select any data.']);
-        } else {
-            Payout::whereIn('id', $request->strIds)->where('status',1)->get()->map(function ($payout) {
-
-
-                if (optional($payout->payoutMethod)->is_automatic == 1) {
-                    $methodObj = 'App\\Services\\Payout\\' . optional($payout->payoutMethod)->code . '\\Card';
-                    $data = $methodObj::payouts($payout);
-
-                    if (!$data) {
-                        return back()->with('alert', 'Method not available or unknown errors occur');
-                    }
-
-                    if ($data['status'] == 'error') {
-                        $payout->last_error = $data['data'];
-                        $payout->status = 3;
-                        $payout->save();
-                        return back()->with('error', $data['data']);
-                    }
-                }
-
-                if (optional($payout->payoutMethod)->is_automatic == 0) {
-                    $transaction = new Transaction();
-                    $transaction->user_id = $payout->user_id;
-                    $transaction->amount = $payout->amount_in_base_currency;
-
-                    $transaction->charge = $payout->charge_in_base_currency;
-                    $transaction->trx_type = '-';
-                    $transaction->trx_id = $payout->trx_id;
-                    $transaction->remarks = 'Withdraw ' . optional($payout->payoutMethod)->name;
-                    $payout->transactional()->save($transaction);
-                    $payout->status = 2;
-                    $payout->save();
-                    $this->userNotify($payout);
-
-                } else {
-                    if (optional($payout->payoutMethod)->code == 'coinbase' || optional($payout->payoutMethod)->code == 'perfectmoney') {
-                        $transaction = new Transaction();
-                        $transaction->user_id = $payout->user_id;
-                        $transaction->amount = $payout->amount_in_base_currency;
-                        $transaction->charge = $payout->charge_in_base_currency;
-                        $transaction->trx_type = '-';
-                        $transaction->trx_id = $payout->trx_id;
-                        $transaction->remarks = 'Withdraw ' . optional($payout->payoutMethod)->name;
-                        $payout->transactional()->save($transaction);
-                        $payout->status = 2;
-                        $payout->save();
-                    } else {
-                        $payout->response_id = $data['response_id'];
-                        $payout->save();
-                    }
-                }
-
-
-            });
-            return response()->json(['success' => 'Payout approved successfully.']);
         }
+
+        $errors = [];
+        $processed = 0;
+        $payouts = Payout::whereIn('id', (array) $request->strIds)
+            ->where('status', 1)
+            ->with('user', 'payoutMethod')
+            ->get();
+
+        foreach ($payouts as $payout) {
+            try {
+                $method = $payout->payoutMethod;
+                if (!$method) {
+                    throw new \DomainException('The payout method is unavailable.');
+                }
+
+                if ((int) $method->is_automatic === 1 && $payout->response_id) {
+                    $errors[] = [
+                        'id' => $payout->id,
+                        'message' => 'The provider already has this payout. Its status remains pending confirmation.',
+                    ];
+                    continue;
+                }
+
+                if ((int) $method->is_automatic === 1) {
+                    $methodClass = 'App\\Services\\Payout\\' . $method->code . '\\Card';
+                    if (!class_exists($methodClass)) {
+                        throw new \DomainException('The payout provider is not configured.');
+                    }
+
+                    $data = $methodClass::payouts($payout);
+                    if (!$data) {
+                        throw new \RuntimeException('The payout provider did not confirm the request. It remains pending review.');
+                    }
+                    if (($data['status'] ?? null) === 'error') {
+                        $this->cancelPayout($payout->id, $data['data'] ?? 'Provider rejected the payout.');
+                        $errors[] = ['id' => $payout->id, 'message' => 'The provider rejected this payout; the reserved balance was returned.'];
+                        continue;
+                    }
+
+                    if (!in_array($method->code, ['coinbase', 'perfectmoney'], true)) {
+                        if (empty($data['response_id'])) {
+                            throw new \RuntimeException('Provider returned no payout tracking ID.');
+                        }
+                        $payout->response_id = $data['response_id'] ?? null;
+                        $payout->save();
+                        $processed++;
+                        continue;
+                    }
+                }
+
+                $payout = $this->recordPayoutApproval($payout->id);
+                $this->userNotify($payout);
+                $processed++;
+            } catch (\Throwable $exception) {
+                Log::error('Bulk payout approval did not complete.', [
+                    'payout_id' => $payout->id,
+                    'exception' => $exception::class,
+                ]);
+                $errors[] = [
+                    'id' => $payout->id,
+                    'message' => 'This payout was not confirmed. It remains available for review.',
+                ];
+            }
+        }
+
+        return response()->json([
+            'success' => $processed,
+            'errors' => $errors,
+            'message' => $errors ? 'Some payouts need review.' : 'Payouts approved successfully.',
+        ]);
     }
 
     public function cancelPayout($id, $feedback)
@@ -359,11 +384,35 @@ class PayoutLogController extends Controller
         }
 
         /* Add money from Sender Wallet */
-        updateBalance($payout->user_id, $payout->net_amount_in_base_currency+0, 1,$payout->wallet_type);
+        try {
+            $payout = DB::transaction(function () use ($id, $feedback) {
+                $payout = Payout::whereKey($id)->lockForUpdate()->firstOrFail();
+                if ((int) $payout->status !== 1) {
+                    throw new \DomainException('This withdrawal has already been processed.');
+                }
 
-        $payout->feedback = $feedback;
-        $payout->status = 3;
-        $payout->save();
+                $wallet = $payout->wallet_type ?: 'balance';
+                if (!in_array($wallet, ['balance', 'interest_balance'], true)) {
+                    throw new \DomainException('The withdrawal wallet is invalid. Contact support.');
+                }
+
+                $user = User::whereKey($payout->user_id)->lockForUpdate()->firstOrFail();
+                $user->{$wallet} = (float) $user->{$wallet} + (float) $payout->net_amount_in_base_currency;
+                $user->save();
+
+                $payout->feedback = $feedback;
+                $payout->status = 3;
+                $payout->save();
+
+                return $payout->fresh(['user', 'method']);
+            }, 3);
+        } catch (\Throwable $exception) {
+            Log::error('Payout cancellation and refund could not be completed.', [
+                'payout_id' => $id,
+                'exception' => $exception::class,
+            ]);
+            throw $exception;
+        }
 
         $receivedUser = $payout->user;
         $params = [
@@ -399,7 +448,7 @@ class PayoutLogController extends Controller
         ];
         $fireBaseAction = "#";
         $this->userPushNotification($payout->user, 'PAYOUT_APPROVED', $msg, $action);
-        $this->userFirebasePushNotification('PAYOUT_APPROVED', $msg, $fireBaseAction);
+        $this->userFirebasePushNotification($payout->user, 'PAYOUT_APPROVED', $msg, $fireBaseAction);
         $this->sendMailSms($payout->user, 'PAYOUT_APPROVED', [
             'gateway_name' => optional($payout->method)->name,
             'amount' => currencyPosition($payout->amount+0),
@@ -444,6 +493,33 @@ class PayoutLogController extends Controller
         $footer = $request->footer_data ?? null;
         $export = new ReportExport($data, $headers, $footer);
         return Excel::download($export, $fileName);
+    }
+
+    private function recordPayoutApproval(int $id, ?string $feedback = null): Payout
+    {
+        return DB::transaction(function () use ($id, $feedback) {
+            $payout = Payout::whereKey($id)->lockForUpdate()->firstOrFail();
+            if ((int) $payout->status !== 1) {
+                throw new \DomainException('This withdrawal has already been processed.');
+            }
+
+            if (!$payout->transactional()->exists()) {
+                $transaction = new Transaction();
+                $transaction->user_id = $payout->user_id;
+                $transaction->amount = $payout->amount_in_base_currency;
+                $transaction->charge = $payout->charge_in_base_currency;
+                $transaction->trx_type = '-';
+                $transaction->trx_id = $payout->trx_id;
+                $transaction->remarks = 'Withdraw ' . optional($payout->payoutMethod)->name;
+                $payout->transactional()->save($transaction);
+            }
+
+            $payout->feedback = $feedback;
+            $payout->status = 2;
+            $payout->save();
+
+            return $payout->fresh(['user', 'method']);
+        }, 3);
     }
 
 }

@@ -26,6 +26,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 
@@ -164,8 +165,8 @@ class HomeController extends Controller
     {
         $validateUser = Validator::make($request->all(),
             [
-                'email' => 'required',
-                'amount' => 'required',
+                'email' => 'required|email',
+                'amount' => 'required|numeric|gt:0',
                 'wallet_type' => ['required', Rule::in(['balance', 'interest_balance'])],
                 'password' => 'required'
             ]);
@@ -199,67 +200,75 @@ class HomeController extends Controller
             return response()->json($this->withErrors('Maximum Transfer Amount ' . $basic->max_transfer . ' ' . $basic->currency));
         }
 
-        try {
-
-            $transferCharge = ($request->amount * $basic->transfer_charge) / 100;
-
-            $user = Auth::user();
-            $wallet_type = $request->wallet_type;
-            if ($user[$wallet_type] >= ($request->amount + $transferCharge)) {
-
-                if (Hash::check($request->password, $user->password)) {
-
-                    $sendMoneyCheck = MoneyTransfer::where('sender_id', $user->id)->where('receiver_id', $receiver->id)->latest()->first();
-
-                    if (isset($sendMoneyCheck) && Carbon::parse($sendMoneyCheck->send_at) > Carbon::now()) {
-
-                        $time = Carbon::parse($sendMoneyCheck->send_at);
-                        $delay = $time->diffInSeconds(Carbon::now());
-                        $delay = gmdate('i:s', $delay);
-
-                        return response()->json($this->withErrors('You can send money to this user after  delay ' . $delay . ' minutes'));
-                    } else {
-
-                        $user[$wallet_type] = round(($user[$wallet_type] - ($transferCharge + $request->amount)), 2);
-                        $user->save();
-
-                        $receiver[$wallet_type] += round($request->amount, 2);
-                        $receiver->save();
-
-
-                        $sendTaka = new MoneyTransfer();
-                        $sendTaka->sender_id = $user->id;
-                        $sendTaka->receiver_id = $receiver->id;
-                        $sendTaka->amount = round($request->amount, 2);
-                        $sendTaka->charge = $transferCharge;
-                        $sendTaka->send_at = Carbon::parse()->addMinutes(1);
-                        $sendTaka->save();
-
-                        $transaction = new Transaction();
-                        $transaction->user_id = $user->id;
-                        $transaction->amount = round($request->amount, 2);
-                        $transaction->charge = $transferCharge;
-                        $transaction->trx_type = '-';
-                        $transaction->balance_type = $wallet_type;
-                        $transaction->remarks = 'Balance Transfer to  ' . $receiver->email;
-                        $transaction->trx_id = $sendTaka->trx;
-                        $transaction->final_balance = $user[$wallet_type];
-                        $transaction->save();
-
-                        $this->moneyTransNotify($user, $receiver, $request->amount, $basic);
-
-                        return response()->json($this->withSuccess('Balance Transfer  has been Successful'));
-                    }
-                } else {
-                    return response()->json($this->withErrors('Password Does Not Match!'));
-                }
-            } else {
-                return response()->json($this->withErrors('Insufficient Balance!'));
-            }
-
-        } catch (\Exception $e) {
-            return response()->json($this->withErrors($e->getMessage()));
+        $user = Auth::user();
+        if (!Hash::check($request->password, $user->password)) {
+            return response()->json($this->withErrors('Password does not match.'));
         }
+
+        $amount = round((float) $request->amount, 2);
+        $transferCharge = ($amount * $basic->transfer_charge) / 100;
+        $walletType = $request->wallet_type;
+
+        try {
+            [$user, $receiver] = DB::transaction(function () use ($user, $receiver, $walletType, $amount, $transferCharge) {
+                $lockedUsers = User::whereIn('id', [$user->id, $receiver->id])
+                    ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+                $sender = $lockedUsers->get($user->id);
+                $recipient = $lockedUsers->get($receiver->id);
+                if (!$sender || !$recipient || (int) $recipient->status === 0) {
+                    throw new \DomainException('The recipient account is unavailable.');
+                }
+                if ((float) $sender->{$walletType} < $amount + $transferCharge) {
+                    throw new \DomainException('Insufficient balance.');
+                }
+
+                $recentTransfer = MoneyTransfer::where('sender_id', $sender->id)
+                    ->where('receiver_id', $recipient->id)->latest()->first();
+                if ($recentTransfer && Carbon::parse($recentTransfer->send_at)->isFuture()) {
+                    $seconds = Carbon::now()->diffInSeconds(Carbon::parse($recentTransfer->send_at));
+                    throw new \DomainException('Please wait ' . gmdate('i:s', $seconds) . ' before sending another transfer to this user.');
+                }
+
+                $sender->{$walletType} = round((float) $sender->{$walletType} - ($transferCharge + $amount), 2);
+                $recipient->{$walletType} = round((float) $recipient->{$walletType} + $amount, 2);
+                $sender->save();
+                $recipient->save();
+
+                $transfer = new MoneyTransfer();
+                $transfer->sender_id = $sender->id;
+                $transfer->receiver_id = $recipient->id;
+                $transfer->amount = $amount;
+                $transfer->charge = $transferCharge;
+                $transfer->send_at = Carbon::now()->addMinute();
+                $transfer->save();
+
+                $transaction = new Transaction();
+                $transaction->user_id = $sender->id;
+                $transaction->amount = $amount;
+                $transaction->charge = $transferCharge;
+                $transaction->trx_type = '-';
+                $transaction->balance_type = $walletType;
+                $transaction->remarks = 'Balance Transfer to ' . $recipient->email;
+                $transaction->trx_id = $transfer->trx;
+                $transaction->final_balance = $sender->{$walletType};
+                $transaction->save();
+
+                return [$sender->fresh(), $recipient->fresh()];
+            }, 3);
+        } catch (\DomainException $exception) {
+            return response()->json($this->withErrors($exception->getMessage()));
+        } catch (\Throwable $exception) {
+            Log::error('API balance transfer could not be completed.', ['exception' => $exception::class]);
+            return response()->json($this->withErrors('We could not confirm this transfer. Check your transaction history before trying again.'), 500);
+        }
+
+        try {
+            $this->moneyTransNotify($user, $receiver, $amount, $basic);
+        } catch (\Throwable $exception) {
+            Log::warning('API balance transfer notifications failed.', ['exception' => $exception::class]);
+        }
+
+        return response()->json($this->withSuccess('Balance transfer completed successfully.'));
     }
 
     public function moneyTransNotify($user, $receiver, $amount, $basic)
@@ -584,8 +593,8 @@ class HomeController extends Controller
     {
         $validateUser = Validator::make($request->all(),
             [
-                'balance_type' => 'required',
-                'amount' => 'required|numeric',
+                'balance_type' => 'required|in:balance,interest_balance',
+                'amount' => 'required|numeric|gt:0',
                 'plan_id' => 'required',
             ]);
 
@@ -600,13 +609,11 @@ class HomeController extends Controller
         }
 
         $timeManage = ManageTime::where('time', $plan->schedule)->first();
-
-        $balance_type = $request->balance_type;
-        if (!in_array($balance_type, ['balance', 'interest_balance'])) {
-            return response()->json($this->withErrors('Invalid Wallet Type'));
+        if (!$timeManage) {
+            return response()->json($this->withErrors('This investment plan is temporarily unavailable. Please try again later.'));
         }
 
-
+        $balance_type = $request->balance_type;
         $amount = $request->amount;
         $basic = basicControl();
 
@@ -618,37 +625,31 @@ class HomeController extends Controller
             return response()->json($this->withErrors("Please invest " . $plan->price));
         }
 
-        if ($amount > $user->{$balance_type}) {
-            return response()->json($this->withErrors("Insufficient Balance"));
-        }
-
         try {
-            $new_balance = getAmount($user->{$balance_type} - $amount);
-            $user->{$balance_type} = $new_balance;
-            $user->total_invest += $request->amount;
-            $user->save();
+            [$user, $invest] = DB::transaction(function () use ($user, $plan, $timeManage, $balance_type, $amount) {
+                $lockedUser = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+                if ((float) $lockedUser->{$balance_type} < $amount) {
+                    throw new \DomainException('Insufficient balance.');
+                }
 
+                $profit = ($plan->profit_type == 1) ? ($amount * $plan->profit) / 100 : $plan->profit;
+                $maturity = ($plan->is_lifetime == 1) ? '-1' : $plan->repeatable;
+                $invest = BasicService::makeInvest($lockedUser, $plan, $amount, $profit, $maturity, $timeManage);
+                if (!$invest) {
+                    throw new \RuntimeException('The investment could not be created.');
+                }
 
-            $profit = ($plan->profit_type == 1) ? ($amount * $plan->profit) / 100 : $plan->profit;
-            $maturity = ($plan->is_lifetime == 1) ? '-1' : $plan->repeatable;
-
-            //// For Fixed Plan
-            if ($plan->fixed_amount != 0 && ($plan->fixed_amount == $amount)) {
-                $invest = BasicService::makeInvest($user, $plan, $amount, $profit, $maturity, $timeManage);
-            } elseif ($plan->fixed_amount == 0) {
-                $invest =  BasicService::makeInvest($user, $plan, $amount, $profit, $maturity, $timeManage);
-            }
-            $trx = null;
-            if (isset($invest) && $invest) {
-                $trx = $invest->trx;
-                $remarks = 'Invested On ' . $plan->name;
-                $transaction =  BasicService::makeTransaction($user, $amount, 0,  '-', $balance_type, $trx, $remarks);
+                $lockedUser->{$balance_type} = getAmount($lockedUser->{$balance_type} - $amount);
+                $lockedUser->total_invest += $amount;
+                $lockedUser->save();
+                $transaction = BasicService::makeTransaction($lockedUser, $amount, 0, '-', $balance_type, $invest->trx, 'Invested On ' . $plan->name);
                 $invest->transactional()->save($transaction);
-            }
+                return [$lockedUser->fresh(), $invest];
+            }, 3);
 
+            try {
             if ($basic->investment_commission == 1) {
-                $type = 'invest';
-                DistributeBonus::dispatch($user, $request->amount, $type);
+                DistributeBonus::dispatch($user, $amount, 'invest');
             }
 
             $msg = [
@@ -676,10 +677,20 @@ class HomeController extends Controller
             $this->userFirebasePushNotification($user, 'PLAN_PURCHASE_NOTIFY_TO_USER', $msg,  route('user.invest-history'));
 
             $this->sendMailSms($user, 'PLAN_PURCHASE_NOTIFY_TO_USER', $msg);
+            } catch (\Throwable $notificationException) {
+                Log::warning('API investment purchase notifications failed.', ['exception' => $notificationException::class]);
+            }
 
-            return response()->json($this->withSuccess('Plan has been Purchased Successfully'));
-        }catch (\Exception $exception){
+            return response()->json($this->withSuccess('Plan has been purchased successfully.'));
+        } catch (\DomainException $exception) {
             return response()->json($this->withErrors($exception->getMessage()));
+        } catch (\Throwable $exception) {
+            Log::error('API investment purchase could not be completed.', [
+                'user_id' => $user->id,
+                'plan_id' => $plan->id,
+                'exception' => $exception::class,
+            ]);
+            return response()->json($this->withErrors('We could not confirm this investment. Check your investment history before trying again.'), 500);
         }
     }
 

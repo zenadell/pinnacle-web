@@ -30,6 +30,11 @@ class Payout extends Model
         return $this->belongsTo(PayoutMethod::class, 'payout_method_id');
     }
 
+    public function payoutMethod()
+    {
+        return $this->method();
+    }
+
     public function getStatusClass()
     {
         return [

@@ -5,6 +5,7 @@ namespace App\Services\SMS;
 
 use Plivo\Resources\PHLO\PhloRestClient;
 use Plivo\Exceptions\PlivoRestException;
+use Illuminate\Support\Facades\Log;
 
 class PlivoService
 {
@@ -22,9 +23,13 @@ class PlivoService
     {
         try {
             $response = $this->phlo->run(["From" => "<sender_id>", "To" => "<destination_number>"]);
-            dd($response);
+            return $response;
         } catch (PlivoRestException $exception) {
-            return ['error' => $exception->getMessage(), 'code' => $exception->getCode()];
+            Log::warning('Plivo message delivery failed.', [
+                'exception' => $exception::class,
+                'code' => $exception->getCode(),
+            ]);
+            return ['error' => 'Message delivery failed.', 'code' => $exception->getCode()];
         }
 
     }

@@ -33,15 +33,23 @@ class BasicService
 
     public function preparePaymentUpgradation($deposit)
     {
-
+        $committed = false;
         try {
             DB::beginTransaction();
+            $deposit = Deposit::whereKey($deposit->id)->lockForUpdate()->firstOrFail();
+
+            if (!in_array((int) $deposit->status, [0, 2], true)) {
+                DB::commit();
+                return true;
+            }
+
             if ( $deposit && $deposit->depositable_type == Deposit::class){
-                if ($deposit->status == 0 || $deposit->status == 2) {
+                if (!$deposit->user) {
+                    throw new \RuntimeException('The deposit account could not be found.');
+                }
                     $deposit->status = 1;
                     $deposit->save();
 
-                    if ($deposit->user) {
                         $user = $deposit->user;
                         $user->balance += $deposit->payable_amount_in_base_currency;
                         $user->total_deposit += $deposit->payable_amount_in_base_currency;
@@ -58,6 +66,7 @@ class BasicService
                         $deposit->transactional()->save($transaction);
                         $deposit->save();
                         DB::commit();
+                        $committed = true;
                         $amount = $deposit->payable_amount_in_base_currency;
                         $basic = basicControl();
                         if ($basic->deposit_commission == 1) {
@@ -99,13 +108,12 @@ class BasicService
                         $this->adminPushNotification('ADD_FUND_USER_ADMIN', $params, $actionAdmin);
                         $this->adminFirebasePushNotification('ADD_FUND_USER_ADMIN', $params, $firebaseAction);
 
-                    }
-
-
                     return true;
-                }
             }elseif ($deposit && $deposit->depositable_type == ManagePlan::class){
                 $plan = ManagePlan::where('id', $deposit->depositable_id)->first();
+                if (!$plan || !$deposit->user) {
+                    throw new \RuntimeException('The investment plan or account could not be found.');
+                }
                 $basic = basicControl();
 
                 if ($plan){
@@ -128,6 +136,9 @@ class BasicService
                     } elseif ($plan->fixed_amount == 0) {
                        $invest = $this->makeInvest($user, $plan, $amount, $profit, $maturity, $timeManage);
                     }
+                    if (!$invest) {
+                        throw new \RuntimeException('The payment amount does not match an available investment plan.');
+                    }
                     $charge = getAmount($deposit->base_currency_charge);
 
                     if ($invest){
@@ -138,6 +149,7 @@ class BasicService
                     }
 
                     DB::commit();
+                    $committed = true;
                     if ($basic->investment_commission == 1) {
                         DistributeBonus::dispatch($user, $amount, 'invest');
                     }
@@ -169,12 +181,29 @@ class BasicService
                     $this->sendMailSms($user, 'PLAN_PURCHASE_NOTIFY_TO_USER', $msg);
 
                 }
+            } else {
+                throw new \RuntimeException('The deposit type is not supported.');
             }
 
-        } catch (\Exception $e) {
-            dd($e->getMessage());
-            DB::rollBack();
-            Log::error('Deposit update error: ' . $e->getMessage());
+        } catch (\Throwable $exception) {
+            if (DB::transactionLevel() > 0) {
+                DB::rollBack();
+            }
+
+            Log::error('Payment processing failed.', [
+                'transaction' => $deposit->trx_id ?? null,
+                'exception' => $exception::class,
+            ]);
+
+            if ($committed) {
+                Log::warning('Payment was applied, but a follow-up task failed.', [
+                    'transaction' => $deposit->trx_id ?? null,
+                    'exception' => $exception::class,
+                ]);
+                return true;
+            }
+
+            throw $exception;
         }
     }
 
@@ -195,7 +224,7 @@ class BasicService
         return $invest;
     }
 
-    public function makeTransaction($user, $amount, $charge, $trx_type = null, $balance_type, $trx_id, $remarks = null)
+    public function makeTransaction($user, $amount, $charge, $trx_type, $balance_type, $trx_id, $remarks = null)
     {
         $transaction = new Transaction();
         $transaction->user_id = $user->id;

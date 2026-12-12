@@ -24,9 +24,23 @@ trait Notify
 {
     public function sendMailSms($user, $templateKey, $params = [], $subject = null, $requestMessage = null)
     {
+        try {
+            $this->mail($user, $templateKey, $params, $subject, $requestMessage);
+        } catch (\Throwable $exception) {
+            Log::warning('User notification email failed.', [
+                'template_key' => $templateKey,
+                'exception' => $exception::class,
+            ]);
+        }
 
-        $this->mail($user, $templateKey, $params, $subject, $requestMessage);
-        $this->sms($user, $templateKey, $params, $requestMessage = null);
+        try {
+            $this->sms($user, $templateKey, $params, $requestMessage);
+        } catch (\Throwable $exception) {
+            Log::warning('User notification SMS failed.', [
+                'template_key' => $templateKey,
+                'exception' => $exception::class,
+            ]);
+        }
     }
 
     public function mail($user, $templateKey = null, $params = [], $subject = null, $requestMessage = null)
@@ -71,9 +85,12 @@ trait Notify
 
 
             Mail::to($user)->queue(new SendMail($email_from, $subject, $message));
-        } catch (\Exception $exception) {
-
-            return true;
+        } catch (\Throwable $exception) {
+            Log::warning('User notification email could not be queued.', [
+                'template_key' => $templateKey,
+                'exception' => $exception::class,
+            ]);
+            return false;
         }
     }
 
@@ -135,7 +152,8 @@ trait Notify
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_ENCODING => '',
                 CURLOPT_MAXREDIRS => 10,
-                CURLOPT_TIMEOUT => 0,
+                CURLOPT_TIMEOUT => 8,
+                CURLOPT_CONNECTTIMEOUT => 3,
                 CURLOPT_FOLLOWLOCATION => true,
                 CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
                 CURLOPT_CUSTOMREQUEST => $actionMethod,
@@ -258,7 +276,8 @@ trait Notify
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_ENCODING => '',
                 CURLOPT_MAXREDIRS => 10,
-                CURLOPT_TIMEOUT => 0,
+                CURLOPT_TIMEOUT => 8,
+                CURLOPT_CONNECTTIMEOUT => 3,
                 CURLOPT_FOLLOWLOCATION => true,
                 CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
                 CURLOPT_CUSTOMREQUEST => $actionMethod,
@@ -318,7 +337,7 @@ trait Notify
             $stack = HandlerStack::create();
             $middleware = new AuthTokenMiddleware($auth);
             $stack->push($middleware);
-            $client = new Client(['handler' => $stack]);
+            $client = new Client(['handler' => $stack, 'timeout' => 8, 'connect_timeout' => 3]);
 
             foreach ($users as $user) {
                 try {
@@ -348,12 +367,12 @@ trait Notify
                         'json' => $data,
                     ]);
 
-                } catch (\Exception $e) {
+                } catch (\Throwable $e) {
                     continue;
                 }
             }
 
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             return 0;
         }
 
@@ -395,7 +414,7 @@ trait Notify
             $user->inAppNotification()->save($inAppNotification);
             event(new UserNotification($inAppNotification, $user->id));
 
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             return 0;
         }
 
@@ -439,7 +458,7 @@ trait Notify
             $stack = HandlerStack::create();
             $middleware = new AuthTokenMiddleware($auth);
             $stack->push($middleware);
-            $client = new Client(['handler' => $stack]);
+            $client = new Client(['handler' => $stack, 'timeout' => 8, 'connect_timeout' => 3]);
 
             foreach ($admins as $admin) {
 
@@ -471,11 +490,11 @@ trait Notify
                         ],
                         'json' => $data,
                     ]);
-                }catch (\Exception $exception){
+                } catch (\Throwable $exception) {
                     continue;
                 }
             }
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             return 0;
         }
     }
@@ -509,37 +528,34 @@ trait Notify
                 $admin->inAppNotification()->save($inAppNotification);
                 event(new AdminNotification($inAppNotification, $admin->id));
             }
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             return 0;
         }
     }
 
     public function adminMail($templateKey = null, $params = [], $subject = null, $requestMessage = null)
     {
-        $basic = basicControl();
+        try {
+            $basic = basicControl();
 
-        if ($basic->email_notification != 1) {
-            return false;
-        }
+            if ($basic->email_notification != 1) {
+                return false;
+            }
 
-        $email_body = $basic->email_description;
-        $templateObj = NotificationTemplate::where('template_key', $templateKey)->where('notify_for', 1)->first();
-        if (!$templateObj) {
+            $email_body = $basic->email_description;
             $templateObj = NotificationTemplate::where('template_key', $templateKey)->where('notify_for', 1)->first();
-        }
 
 
 
-        if (!$templateObj) {
-            return false;
-        }
+            if (!$templateObj) {
+                return false;
+            }
 
-        if (!$templateObj->status['mail']) {
-            return false;
-        }
+            if (!$templateObj->status['mail']) {
+                return false;
+            }
 
-        $message = $email_body;
-        if ($templateObj) {
+            $message = $email_body;
             $message = str_replace("[[message]]", $templateObj->email, $message);
 
             if (empty($message)) {
@@ -548,23 +564,29 @@ trait Notify
             foreach ($params as $code => $value) {
                 $message = str_replace('[[' . $code . ']]', $value, $message);
             }
-        } else {
-            $message = str_replace("[[message]]", $requestMessage, $message);
+
+            $subject = ($subject == null) ? $templateObj->subject : $subject;
+            $email_from = $basic->sender_email;
+            $admins = Admin::all();
+            foreach ($admins as $admin) {
+                $adminMessage = str_replace("[[name]]", $admin->username, $message);
+                try {
+                    Mail::to($admin)->queue(new SendMail($email_from, $subject, $adminMessage));
+                } catch (\Throwable $exception) {
+                    Log::warning('Admin notification email could not be queued.', [
+                        'template_key' => $templateKey,
+                        'exception' => $exception::class,
+                    ]);
+                }
+            }
+        } catch (\Throwable $exception) {
+            Log::warning('Admin notification could not be prepared.', [
+                'template_key' => $templateKey,
+                'exception' => $exception::class,
+            ]);
+            return false;
         }
 
-        $subject = ($subject == null) ? $templateObj->subject : $subject;
-        $email_from = $basic->sender_email;
-        $admins = Admin::all();
-        foreach ($admins as $admin) {
-            $message = str_replace("[[name]]", $admin->username, $message);
-            try {
-                Mail::to($admin)->queue(new SendMail($email_from, $subject, $message));
-            } catch (\Throwable $exception) {
-                Log::warning('Admin notification email could not be queued.', [
-                    'template_key' => $templateKey,
-                    'exception' => $exception::class,
-                ]);
-            }
-        }
+        return true;
     }
 }

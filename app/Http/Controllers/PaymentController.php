@@ -11,9 +11,11 @@ use App\Traits\Upload;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Facades\App\Services\BasicService;
-use Exception;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use Throwable;
 
 
 class PaymentController extends Controller
@@ -42,11 +44,11 @@ class PaymentController extends Controller
         try {
             $deposit = Deposit::with('user', 'depositable')->where(['trx_id' => $trx_id, 'status' => 0])->first();
             if (!$deposit) {
-                throw new Exception('Invalid Payment Request.');
+                throw new \RuntimeException('Invalid payment request.');
             }
             $gateway = Gateway::findOrFail($deposit->payment_method_id);
             if (!$gateway) {
-                throw new Exception('Invalid Payment Gateway.');
+                throw new \RuntimeException('Invalid payment gateway.');
             }
 
             if (999 < $gateway->id) {
@@ -67,9 +69,12 @@ class PaymentController extends Controller
             $page_title = 'Payment Confirm';
             return view(template() . $data->view, compact('data', 'page_title', 'deposit'));
 
-        } catch (Exception $exception) {
-            session()->flash('warning', 'Something went wrong. Please try again.');
-            return back()->with('error', $exception->getMessage());
+        } catch (Throwable $exception) {
+            Log::warning('Payment page could not be prepared.', [
+                'exception' => $exception::class,
+            ]);
+            session()->flash('warning', 'We could not open the payment page. Check your deposit history before trying again.');
+            return redirect()->route('user.fund.index')->with('error', 'This payment method is temporarily unavailable. Please try again later.');
         }
     }
 
@@ -80,41 +85,59 @@ class PaymentController extends Controller
         }
 
         if ($code == 'coinbasecommerce') {
-            $gateway = Gateway::where('code', $code)->first();
-            $postdata = file_get_contents("php://input");
-            $res = json_decode($postdata);
-
-            if (isset($res->event)) {
-                $deposit = Deposit::with('user')->where('trx_id', $res->event->data->metadata->trx)->orderBy('id', 'DESC')->first();
-                $sentSign = $request->header('X-Cc-Webhook-Signature');
-                $sig = hash_hmac('sha256', $postdata, $gateway->parameters->secret);
-
-                if ($sentSign == $sig) {
-                    if ($res->event->type == 'charge:confirmed' && $deposit->status == 0) {
-                        BasicService::preparePaymentUpgradation($deposit);
-                    }
+            try {
+                $gateway = Gateway::where('code', $code)->first();
+                $postdata = file_get_contents('php://input');
+                $res = json_decode($postdata);
+                $trx = $res->event->data->metadata->trx ?? null;
+                $secret = $gateway->parameters->secret ?? null;
+                if (!$gateway || !$trx || !$secret) {
+                    return response('Invalid payment callback.', 400);
                 }
-            }
-            session()->flash('success', 'You request has been processing.');
 
-            return redirect()->route('success');
+                $deposit = Deposit::with('user')->where('trx_id', $trx)->orderByDesc('id')->first();
+                if (!$deposit) {
+                    return response('Payment record not found.', 404);
+                }
+
+                $sentSignature = (string) $request->header('X-Cc-Webhook-Signature');
+                $expectedSignature = hash_hmac('sha256', $postdata, $secret);
+                if (!$sentSignature || !hash_equals($expectedSignature, $sentSignature)) {
+                    return response('Invalid payment signature.', 403);
+                }
+
+                if (($res->event->type ?? null) === 'charge:confirmed' && (int) $deposit->status === 0) {
+                    BasicService::preparePaymentUpgradation($deposit);
+                }
+
+                return response('Callback received.', 200);
+            } catch (Throwable $exception) {
+                Log::error('Coinbase payment callback could not be processed.', [
+                    'exception' => $exception::class,
+                ]);
+                return response('Payment callback could not be processed.', 500);
+            }
         }
 
         try {
             $gateway = Gateway::where('code', $code)->first();
             if (!$gateway) {
-                throw new Exception('Invalid Payment Gateway.');
+                throw new \RuntimeException('Invalid payment gateway.');
             }
             if (isset($trx)) {
                 $deposit = Deposit::with('user')->where('trx_id', $trx)->first();
-                if (!$deposit) throw new Exception('Invalid Payment Request.');
+                if (!$deposit) throw new \RuntimeException('Invalid payment request.');
             }
 
             $gatewayObj = 'App\\Services\\Gateway\\' . $code . '\\Payment';
             $data = $gatewayObj::ipn($request, $gateway, $deposit ?? null, $trx ?? null, $type ?? null);
 
-        } catch (\Exception $exception) {
-            return back()->with('error', $exception->getMessage());
+        } catch (Throwable $exception) {
+            Log::warning('Payment provider callback could not be processed.', [
+                'gateway' => $code,
+                'exception' => $exception::class,
+            ]);
+            return response('Payment callback could not be processed.', 500);
         }
         if (isset($data['redirect'])) {
             return redirect($data['redirect'])->with($data['status'], $data['msg']);
@@ -127,6 +150,9 @@ class PaymentController extends Controller
         $data = Deposit::where('trx_id', $trx_id)->orderBy('id', 'DESC')->with(['gateway', 'user'])->first();
         if (is_null($data)) {
             return redirect()->route('page')->with('error', 'Invalid Request');
+        }
+        if (!Auth::check() || (int) $data->user_id !== (int) Auth::id()) {
+            return redirect()->route('login')->with('warning', 'Please sign in with the account that started this payment.');
         }
         if ($data->status != 0) {
             return redirect()->route('page')->with('error', 'Invalid Request');
@@ -173,7 +199,7 @@ class PaymentController extends Controller
                                     'validation' => $inVal->validation,
                                     'type' => $inVal->type,
                                 ];
-                            } catch (\Exception $exp) {
+                            } catch (Throwable $exp) {
                                 session()->flash('error', 'Could not upload your ' . $inKey);
                                 return back()->withInput();
                             }
@@ -190,11 +216,19 @@ class PaymentController extends Controller
             }
         }
 
-        $data->update([
-            'information' => $reqField,
-            'created_at' => Carbon::now(),
-            'status' => 2,
-        ]);
+        try {
+            $data->update([
+                'information' => $reqField,
+                'created_at' => Carbon::now(),
+                'status' => 2,
+            ]);
+        } catch (Throwable $exception) {
+            Log::warning('Manual payment proof could not be saved.', [
+                'transaction' => $data->trx_id,
+                'exception' => $exception::class,
+            ]);
+            return back()->withInput()->with('error', 'We could not save your payment proof. Please check your deposit history before submitting again.');
+        }
 
         $msg = [
             'username' => optional($data->user)->username,
@@ -208,9 +242,16 @@ class PaymentController extends Controller
             "icon" => "fa fa-money-bill-alt text-white"
         ];
 
-        $this->adminPushNotification('PAYMENT_REQUEST', $msg, $action);
-        $this->adminFirebasePushNotification('PAYMENT_REQUEST', $msg, $action);
-        $this->adminMail('PAYMENT_REQUEST', $msg);
+        try {
+            $this->adminPushNotification('PAYMENT_REQUEST', $msg, $action);
+            $this->adminFirebasePushNotification('PAYMENT_REQUEST', $msg, $action);
+            $this->adminMail('PAYMENT_REQUEST', $msg);
+        } catch (Throwable $exception) {
+            Log::warning('Manual payment proof notifications failed.', [
+                'transaction' => $data->trx_id,
+                'exception' => $exception::class,
+            ]);
+        }
         session()->flash('success', 'You request has been taken.');
         return redirect()->route('user.fund.index');
 
@@ -238,27 +279,32 @@ class PaymentController extends Controller
             return back()->withErrors($validator)->withInput();
         }
 
-        $basic = basicControl();
-        $plan_id =  decrypt(session()->get('plan_id'));
-        $amount = decrypt(session()->get('amount'));
-
-        $plan = null;
-        if ($plan_id){
-            $plan = ManagePlan::where('id', $plan_id)->where('status', 1)->first();
+        if (!Auth::check()) {
+            return redirect()->route('login')->with('warning', 'Please sign in to continue with your payment.');
         }
 
-        $gateway = $request->gateway;
-        $currency = $request->supported_currency;
-        $cryptoCurrency = $request->supported_crypto_currency;
-
         try {
-            if ($amount && $plan){
-                $checkAmountValidate = $this->validationCheck($amount, $gateway, $currency, $cryptoCurrency,'payment');
-                if ($checkAmountValidate['status'] == 'error') {
-                    return back()->with('error', $checkAmountValidate['msg']);
-                }
+            $planIdToken = session()->get('plan_id');
+            $amountToken = session()->get('amount');
+            if (!$planIdToken || !$amountToken) {
+                return redirect()->route('user.plan')->with('error', 'Your payment session expired. Please select the investment plan again.');
+            }
+
+            $planId = decrypt($planIdToken);
+            $amount = decrypt($amountToken);
+            $plan = ManagePlan::where('id', $planId)->where('status', 1)->first();
+            if (!$plan || !is_numeric($amount) || (float) $amount <= 0) {
+                return redirect()->route('user.plan')->with('error', 'This plan is unavailable. Please choose another plan.');
+            }
+
+            $checkAmountValidate = $this->validationCheck($amount, $request->gateway, $request->supported_currency, $request->supported_crypto_currency, 'payment');
+            if (!is_array($checkAmountValidate) || ($checkAmountValidate['status'] ?? 'error') !== 'success') {
+                return back()->with('error', $checkAmountValidate['msg'] ?? 'This payment option is temporarily unavailable. Please try again later.');
+            }
+
+            $deposit = DB::transaction(function () use ($checkAmountValidate, $amount, $plan) {
                 $deposit = Deposit::create([
-                    'user_id' => Auth::user()->id,
+                    'user_id' => Auth::id(),
                     'payment_method_id' => $checkAmountValidate['data']['gateway_id'],
                     'payment_method_currency' => $checkAmountValidate['data']['currency'],
                     'amount' => $amount,
@@ -269,14 +315,16 @@ class PaymentController extends Controller
                     'payable_amount_in_base_currency' => $checkAmountValidate['data']['payable_amount_base_in_currency'],
                     'status' => 0,
                 ]);
-
                 $plan->depositable()->save($deposit);
-
-                return redirect(route('payment.process', $deposit->trx_id));
-
-            }
-        }catch (\Exception $exception){
-            return back()->with('error', $exception->getMessage());
+                return $deposit;
+            }, 3);
+            return redirect()->route('payment.process', $deposit->trx_id);
+        } catch (Throwable $exception) {
+            Log::warning('Plan payment request could not be created.', [
+                'exception' => $exception::class,
+                'user_id' => Auth::id(),
+            ]);
+            return back()->with('error', 'We could not start this payment. Check your activity before trying again.');
         }
 
     }

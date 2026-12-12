@@ -9,6 +9,9 @@ use App\Models\Gateway;
 use Illuminate\Http\Request;
 use App\Traits\PaymentValidationCheck;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Validator;
 
 class DepositController extends Controller
 {
@@ -18,7 +21,14 @@ class DepositController extends Controller
     public function supportedCurrency(Request $request)
     {
         $gateway = Gateway::where('id', $request->gateway)->first();
-        $pmCurrency =  $gateway->receivable_currencies[0]->name ?? $gateway->receivable_currencies[0]->currency;
+        if (!$gateway) {
+            return response()->json(['success' => false, 'message' => 'Payment method is temporarily unavailable.'], 404);
+        }
+        $firstCurrency = $gateway->receivable_currencies[0] ?? null;
+        $pmCurrency = $firstCurrency->name ?? $firstCurrency->currency ?? null;
+        if (!$pmCurrency) {
+            return response()->json(['success' => false, 'message' => 'This payment method has no available currencies.'], 422);
+        }
         $isCrypto = $gateway->id < 1000 && checkTo($gateway->currencies, $pmCurrency) == 1;
 
 
@@ -44,6 +54,10 @@ class DepositController extends Controller
 
     public function checkAmountValidate($amount, $selectedCurrency, $selectGateway, $selectedCryptoCurrency = null)
     {
+        if (!is_numeric($amount) || !is_finite((float) $amount) || (float) $amount <= 0) {
+            return ['status' => false, 'message' => 'Enter a valid payment amount.'];
+        }
+
         $selectGateway = Gateway::where('id', $selectGateway)->where('status', 1)->first();
         if (!$selectGateway) {
             return ['status' => false, 'message' => "Payment method not available for this transaction"];
@@ -92,6 +106,10 @@ class DepositController extends Controller
             } else {
                 return null;
             }
+        }
+
+        if (empty($currencyInfo) || !is_numeric($currencyInfo->conversion_rate ?? null) || (float) $currencyInfo->conversion_rate <= 0) {
+            return ['status' => false, 'message' => 'This payment currency is temporarily unavailable. Please choose another currency.'];
         }
 
 
@@ -143,6 +161,20 @@ class DepositController extends Controller
 
     public function paymentRequest(Request $request)
     {
+        if (!Auth::check()) {
+            return redirect()->route('login')->with('warning', 'Please sign in to start a deposit.');
+        }
+
+        $validator = Validator::make($request->all(), [
+            'amount' => ['required', 'numeric', 'gt:0'],
+            'gateway_id' => ['required', 'integer'],
+            'supported_currency' => ['required', 'string'],
+        ]);
+
+        if ($validator->fails()) {
+            return back()->withErrors($validator)->withInput();
+        }
+
         $amount = $request->amount;
         $gateway = $request->gateway_id;
         $currency = $request->supported_currency??'';
@@ -152,29 +184,35 @@ class DepositController extends Controller
             $checkAmountValidate = $this->validationCheck($amount, $gateway, $currency, $cryptoCurrency);
 
 
-            if ($checkAmountValidate['status'] == 'error') {
-                return back()->with('error', $checkAmountValidate['msg']);
+            if (!is_array($checkAmountValidate) || ($checkAmountValidate['status'] ?? 'error') !== 'success') {
+                return back()->withInput()->with('error', $checkAmountValidate['msg'] ?? 'This payment method is temporarily unavailable. Please try again later.');
             }
 
-            $deposit = Deposit::create([
-                'user_id' => Auth::user()->id,
-                'depositable_type' => 'App\Models\Deposit',
-                'payment_method_id' => $checkAmountValidate['data']['gateway_id'],
-                'payment_method_currency' => $checkAmountValidate['data']['currency'],
-                'amount' => $amount,
-                'percentage_charge' => $checkAmountValidate['data']['percentage_charge'],
-                'fixed_charge' => $checkAmountValidate['data']['fixed_charge'],
-                'payable_amount' => $checkAmountValidate['data']['payable_amount'],
-                'base_currency_charge' => $checkAmountValidate['data']['base_currency_charge'],
-                'payable_amount_in_base_currency' => $checkAmountValidate['data']['payable_amount_base_in_currency'],
-                'status' => 0,
-            ]);
+            $deposit = DB::transaction(function () use ($checkAmountValidate, $amount) {
+                return Deposit::create([
+                    'user_id' => Auth::id(),
+                    'depositable_type' => Deposit::class,
+                    'payment_method_id' => $checkAmountValidate['data']['gateway_id'],
+                    'payment_method_currency' => $checkAmountValidate['data']['currency'],
+                    'amount' => $amount,
+                    'percentage_charge' => $checkAmountValidate['data']['percentage_charge'],
+                    'fixed_charge' => $checkAmountValidate['data']['fixed_charge'],
+                    'payable_amount' => $checkAmountValidate['data']['payable_amount'],
+                    'base_currency_charge' => $checkAmountValidate['data']['base_currency_charge'],
+                    'payable_amount_in_base_currency' => $checkAmountValidate['data']['payable_amount_base_in_currency'],
+                    'status' => 0,
+                ]);
+            }, 3);
 
             return redirect(route('payment.process', $deposit->trx_id));
 
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            Log::warning('Deposit request could not be created.', [
+                'exception' => $e::class,
+                'user_id' => Auth::id(),
+            ]);
 
-            return back()->with('error', $e->getMessage());
+            return back()->withInput()->with('error', 'We could not start this deposit. Check your deposit history before trying again.');
         }
     }
 

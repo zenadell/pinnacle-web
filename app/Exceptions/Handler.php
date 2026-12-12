@@ -3,6 +3,8 @@
 namespace App\Exceptions;
 
 use Illuminate\Foundation\Exceptions\Handler as ExceptionHandler;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Throwable;
 
 class Handler extends ExceptionHandler
@@ -26,5 +28,33 @@ class Handler extends ExceptionHandler
         $this->reportable(function (Throwable $e) {
             //
         });
+    }
+
+    public function render($request, Throwable $exception)
+    {
+        $response = parent::render($request, $exception);
+
+        if ($response->getStatusCode() < 500) {
+            return $response;
+        }
+
+        $reference = Str::upper(Str::random(10));
+
+        Log::error('Request could not be completed.', [
+            'reference' => $reference,
+            'exception' => $exception::class,
+            'path' => $request->path(),
+        ]);
+
+        if ($request->expectsJson()) {
+            return response()->json([
+                'message' => 'We could not complete that request. Please check your activity before trying again.',
+                'reference' => $reference,
+            ], $response->getStatusCode());
+        }
+
+        return response()->view('errors.unexpected', [
+            'reference' => $reference,
+        ], $response->getStatusCode());
     }
 }

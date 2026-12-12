@@ -4,7 +4,7 @@ namespace App\Services\Payout\flutterwave;
 
 use App\Models\Payout;
 use App\Models\PayoutMethod;
-use App\Models\Transaction;
+use App\Services\PayoutReservationService;
 use Facades\App\Services\BasicCurl;
 
 class Card
@@ -89,18 +89,14 @@ class Card
                     $payout = Payout::where('response_id', $apiResponse->data->id)->first();
                     if ($payout) {
                         if ($apiResponse->data->status == 'SUCCESSFUL') {
-                            $transaction = new Transaction();
-                            $transaction->amount = $payout->amount_in_base_currency;
-                            $transaction->charge = $payout->charge_in_base_currency;
-                            $transaction->currency_id = $payout->currency_id;
-                            $payout->transactional()->save($transaction);
-                            $payout->status = 2;
-                            $payout->save();
+                            app(PayoutReservationService::class)->complete($payout->id);
                         }
                         if ($apiResponse->data->status == 'FAILED') {
-                            $payout->status = 6;
-                            $payout->last_error = $apiResponse->data->complete_message;
-                            $payout->save();
+                            app(PayoutReservationService::class)->failAndRefund(
+                                $payout->trx_id,
+                                (int) $payout->user_id,
+                                (string) ($apiResponse->data->complete_message ?? 'Flutterwave transfer failed.')
+                            );
                         }
                     }
                 }

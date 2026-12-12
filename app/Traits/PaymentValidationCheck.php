@@ -3,7 +3,7 @@
 namespace App\Traits;
 
 use App\Models\Gateway;
-use Mockery\Exception;
+use Illuminate\Support\Facades\Log;
 
 trait PaymentValidationCheck
 {
@@ -11,6 +11,10 @@ trait PaymentValidationCheck
     {
 
         try {
+            if (!is_numeric($amount) || !is_finite((float) $amount) || (float) $amount <= 0) {
+                return ['status' => 'error', 'msg' => 'Enter a valid payment amount.'];
+            }
+
             $gateway = Gateway::where('id', $gateway)->where('status', 1)->first();
 
             if (!$gateway) {
@@ -77,6 +81,13 @@ trait PaymentValidationCheck
                 ];
             }
 
+            if (!is_numeric($currencyInfo->conversion_rate) || (float) $currencyInfo->conversion_rate <= 0) {
+                return [
+                    'status' => 'error',
+                    'msg' => 'This payment currency is temporarily unavailable. Please choose another currency.',
+                ];
+            }
+
             if ($amount < $currencyInfo->min_limit || $amount > $currencyInfo->max_limit) {
                 return [
                     'status' => 'error',
@@ -120,10 +131,13 @@ trait PaymentValidationCheck
                 'status' => 'success',
                 'data' => $data
             ];
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
+            Log::warning('Payment amount validation failed.', [
+                'exception' => $e::class,
+            ]);
             return [
                 'status' => 'error',
-                'msg' => $e->getMessage()
+                'msg' => 'We could not validate this payment option. Please try again later.'
             ];
         }
 

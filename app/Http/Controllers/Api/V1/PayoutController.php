@@ -10,10 +10,12 @@ use App\Traits\Notify;
 use App\Traits\Upload;
 use App\Models\Payout;
 use App\Models\PayoutMethod;
+use App\Services\PayoutReservationService;
 use Carbon\Carbon;
 use Facades\App\Services\BasicService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -61,7 +63,7 @@ class PayoutController extends Controller
         }
         $rules = [
             'wallet_type' => ['required', 'in:balance,interest_balance'],
-            'amount' => ['required', 'numeric'],
+            'amount' => ['required', 'numeric', 'gt:0'],
             'payout_method_id' => ['required'],
             'supported_currency' => ['required'],
         ];
@@ -76,8 +78,8 @@ class PayoutController extends Controller
 
         $checkAmountValidateData = $this->checkAmountValidate($amount,$supportedCurrency,$payoutMethod);
 
-        if (!$checkAmountValidateData['status']) {
-            return $this->jsonError($checkAmountValidateData['message'],200);
+        if (!is_array($checkAmountValidateData) || empty($checkAmountValidateData['status'])) {
+            return $this->jsonError($checkAmountValidateData['message'] ?? 'This payout method is temporarily unavailable. Please try again later.',200);
         }
         $user = Auth::user();
 
@@ -147,7 +149,11 @@ class PayoutController extends Controller
     public function payoutPaystackSubmit(Request $request, $trx_id)
     {
         $basicControl = basicControl();
-        $payout = Payout::where('trx_id', $trx_id)->first();
+        $user = Auth::user();
+        $payout = Payout::where('trx_id', $trx_id)->where('user_id', $user->id)->first();
+        if (!$payout || (int) $payout->status !== 0) {
+            return $this->jsonError('This payout request is unavailable or has already been submitted. Check your withdrawal history.', 200);
+        }
         $payoutMethod = PayoutMethod::findOrFail($payout->payout_method_id);
 
         if (empty($request->bank)) {
@@ -155,8 +161,8 @@ class PayoutController extends Controller
         }
 
         $checkAmountValidate = $this->checkAmountValidate($payout->amount, $payout->payout_currency_code, $payout->payout_method_id);
-        if (!$checkAmountValidate['status']) {
-            return response()->json($this->withErrors($checkAmountValidate['message']));
+        if (!is_array($checkAmountValidate) || empty($checkAmountValidate['status'])) {
+            return response()->json($this->withErrors($checkAmountValidate['message'] ?? 'This payout method is temporarily unavailable. Please try again later.'));
         }
 
         $rules = [];
@@ -187,7 +193,7 @@ class PayoutController extends Controller
         $reqField = [];
 
         foreach ($request->except('_token', '_method', 'type', 'currency_code', 'bank') as $k => $v) {
-            foreach ($params as $inKey => $inVal) {
+            foreach (($params ?? []) as $inKey => $inVal) {
                 if ($k == $inVal->field_name) {
                     if ($inVal->type == 'file' && $request->hasFile($inKey)) {
                         try {
@@ -225,49 +231,105 @@ class PayoutController extends Controller
             'type' => 'number',
         ];
 
-        $payout->information = $reqField;
-        $payout->status = 1;
-        $payout->save();
-        $user = Auth::user();
-        if ($user->{$payout->wallet_type} < $payout->net_amount_in_base_currency){
-            return $this->withErrors('Insufficient Balance to deducted');
+        try {
+            $payout = app(PayoutReservationService::class)->reserve($trx_id, $user->id, [
+                'information' => $reqField,
+            ]);
+        } catch (\DomainException | \InvalidArgumentException $exception) {
+            return response()->json($this->withErrors($exception->getMessage()));
+        } catch (\Throwable $exception) {
+            Log::error('API payout could not be reserved.', ['exception' => $exception::class]);
+            return response()->json($this->withErrors('We could not confirm this payout. Check its status before trying again.'), 503);
         }
-        $updateBalance = updateBalance($payout->user_id, $payout->net_amount_in_base_currency, 0,$payout->wallet_type);
         if (optional($payout->payoutMethod)->is_automatic == 1 && $basicControl->automatic_payout_permission) {
-            $autoPayout =  $this->automaticPayout($payout);
-            if ($autoPayout['status'] === false){
-                return response()->json($this->withErrors($autoPayout['data']));
-            }else{
-                $this->userNotify($user, $payout); // send user notification
-                return response()->json($this->withSuccess('Payout Successfully Completed'));
+            $autoPayout = $this->automaticPayout($payout);
+            $this->userNotify($user, $payout);
+            if ($autoPayout['status'] === 'rejected') {
+                return response()->json($this->withErrors($autoPayout['data']), 422);
             }
+            if ($autoPayout['status'] === 'pending') {
+                return response()->json($this->withSuccess($autoPayout['data']), 202);
+            }
+
+            return response()->json($this->withSuccess($autoPayout['data']));
         }
 
-        $this->userNotify($user, $payout); // send user notification
+        $this->userNotify($user, $payout);
         return response()->json($this->withSuccess('Payout generated successfully'));
     }
     public function automaticPayout($payout)
     {
         $methodObj = 'App\\Services\\Payout\\' . optional($payout->payoutMethod)->code . '\\Card';
-        $data = $methodObj::payouts($payout);
-
-        if (!$data) {
-            return [
-                'status' => false,
-                'data' => 'Method not available or unknown errors occur'
-            ];
+        if (!class_exists($methodObj)) {
+            Log::warning('API payout provider is unavailable.', ['payout_id' => $payout->id]);
+            return ['status' => 'pending', 'data' => 'The payout is pending because its provider is unavailable.'];
         }
 
-        if ($data['status'] == 'error') {
-            $payout->last_error = $data['data'];
-            $payout->status = 3;
-            $payout->save();
-            return ['status' => false, 'data' => $data['data']];
+        try {
+            $data = $methodObj::payouts($payout);
+        } catch (\Throwable $exception) {
+            Log::error('API payout provider did not confirm the request.', [
+                'payout_id' => $payout->id,
+                'exception' => $exception::class,
+            ]);
+            return ['status' => 'pending', 'data' => 'The payout is pending provider confirmation. Check its status before trying again.'];
         }
-        return true;
+
+        if (!is_array($data) || !isset($data['status'])) {
+            Log::warning('API payout provider returned an unknown result.', ['payout_id' => $payout->id]);
+            return ['status' => 'pending', 'data' => 'The payout is pending provider confirmation. Check its status before trying again.'];
+        }
+
+        if ($data['status'] === 'error') {
+            try {
+                app(PayoutReservationService::class)->failAndRefund($payout->trx_id, (int) $payout->user_id, (string) ($data['data'] ?? 'Provider rejected the payout.'));
+                return ['status' => 'rejected', 'data' => 'The payout provider rejected the request. The reserved balance has been returned.'];
+            } catch (\Throwable $exception) {
+                Log::critical('API rejected payout could not be refunded.', [
+                    'payout_id' => $payout->id,
+                    'exception' => $exception::class,
+                ]);
+                return ['status' => 'pending', 'data' => 'The provider rejected the payout, but the balance update needs support review. Do not retry yet.'];
+            }
+        }
+
+        if ($data['status'] !== 'success') {
+            return ['status' => 'pending', 'data' => 'The payout is pending provider confirmation. Check its status before trying again.'];
+        }
+
+        $responseId = $data['response_id'] ?? null;
+        if ($responseId) {
+            try {
+                $payout->response_id = $responseId;
+                $payout->save();
+            } catch (\Throwable $exception) {
+                Log::critical('API provider accepted payout but its confirmation ID could not be stored.', [
+                    'payout_id' => $payout->id,
+                    'exception' => $exception::class,
+                ]);
+                return ['status' => 'pending', 'data' => 'The provider accepted this payout but status tracking needs support review. Do not retry yet.'];
+            }
+            return ['status' => 'pending', 'data' => 'Payout submitted. Its status will update after provider confirmation.'];
+        }
+
+        if (in_array(optional($payout->payoutMethod)->code, ['coinbase', 'perfectmoney'], true)) {
+            try {
+                app(PayoutReservationService::class)->complete($payout->id);
+                return ['status' => 'completed', 'data' => 'Payout completed successfully.'];
+            } catch (\Throwable $exception) {
+                Log::critical('API synchronous payout completion could not be recorded.', [
+                    'payout_id' => $payout->id,
+                    'exception' => $exception::class,
+                ]);
+                return ['status' => 'pending', 'data' => 'The provider accepted this payout, but its status needs support review. Do not retry yet.'];
+            }
+        }
+
+        return ['status' => 'pending', 'data' => 'The payout is pending provider confirmation. Check its status before trying again.'];
     }
     public function userNotify($user, $payout)
     {
+        try {
         $params = [
             'sender' => $user->name,
             'amount' => currencyPosition(getAmount($payout->amount_in_base_currency)),
@@ -300,11 +362,21 @@ class PayoutController extends Controller
         $this->userFirebasePushNotification($user, 'PAYOUT_REQUEST_FROM', $params, $firebaseAction);
 
         return true;
+        } catch (\Throwable $exception) {
+            Log::warning('API payout notifications failed.', [
+                'payout_id' => $payout->id,
+                'exception' => $exception::class,
+            ]);
+            return false;
+        }
     }
     public function payoutFlutterwaveSubmit(Request $request, $trx_id)
     {
         $user = Auth::user();
-        $payout = Payout::with('method')->where('trx_id', $trx_id)->first();
+        $payout = Payout::with('method')->where('trx_id', $trx_id)->where('user_id', $user->id)->first();
+        if (!$payout || (int) $payout->status !== 0) {
+            return $this->jsonError('This payout request is unavailable or has already been submitted. Check your withdrawal history.', 200);
+        }
         $purifiedData = Purify::clean($request->all());
         if (empty($purifiedData['transfer_name'])) {
             return $this->jsonError('Transfer field is required',200);
@@ -334,8 +406,8 @@ class PayoutController extends Controller
 
         $checkAmountValidate = $this->checkAmountValidate($payout->amount, $payout->payout_currency_code, $payout->payout_method_id);
 
-        if (!$checkAmountValidate['status']) {
-            return $this->jsonError($checkAmountValidate['message'],200);
+        if (!is_array($checkAmountValidate) || empty($checkAmountValidate['status'])) {
+            return $this->jsonError($checkAmountValidate['message'] ?? 'This payout method is temporarily unavailable. Please try again later.',200);
         }
 
 
@@ -408,8 +480,15 @@ class PayoutController extends Controller
 
 
             $payoutMethod = PayoutMethod::find($payout->payout_method_id);
+            if (!$payoutMethod) {
+                return $this->jsonError('This payout method is temporarily unavailable. Your balance has not been changed.', 200);
+            }
             $payoutCurrencies = $payoutMethod->payout_currencies;
             $currencyInfo = collect($payoutCurrencies)->where('name', $payout->payout_currency_code)->first();
+
+            if (!$currencyInfo || empty($currencyInfo->conversion_rate)) {
+                return $this->jsonError('This payout currency is temporarily unavailable. Your balance has not been changed.', 200);
+            }
 
             $reqField['amount'] = [
                 'field_name' => 'amount',
@@ -417,28 +496,31 @@ class PayoutController extends Controller
                 'type' => 'text',
             ];
 
-            $payout->information = $reqField;
-            $payout->meta_field = $metaField;
-
-
         } else {
-            $payout->information = null;
-            $payout->meta_field = null;
+            $reqField = null;
+            $metaField = null;
         }
 
-        $payout->status = 1;
-        $payout->save();
-        if ($user->{$payout->wallet_type} < $payout->net_amount_in_base_currency){
-            return $this->jsonError('Insufficient Balance to deducted');
+        try {
+            $payout = app(PayoutReservationService::class)->reserve($trx_id, $user->id, [
+                'information' => $reqField,
+                'meta_field' => $metaField,
+            ]);
+        } catch (\DomainException | \InvalidArgumentException $exception) {
+            return $this->jsonError($exception->getMessage(), 200);
+        } catch (\Throwable $exception) {
+            Log::error('API payout could not be reserved.', ['exception' => $exception::class]);
+            return response()->json($this->withErrors('We could not confirm this payout. Check its status before trying again.'), 503);
         }
-        $updateBalance = updateBalance($payout->user_id, $payout->net_amount_in_base_currency, 0,$payout->wallet_type); //update user balance
+
         $this->userNotify($user, $payout); // send user notification
         return $this->jsonSuccess([],'Payout generated successfully');
     }
     public function payoutSubmit(Request $request,$trx_id)
     {
-        $payout = Payout::where('trx_id', $trx_id)->first();
-        if (!$payout){
+        $user = Auth::user();
+        $payout = Payout::where('trx_id', $trx_id)->where('user_id', $user->id)->first();
+        if (!$payout || (int) $payout->status !== 0){
             return $this->jsonError('Payout not found',200);
         }
         $payoutMethod = PayoutMethod::findOrFail($payout->payout_method_id);
@@ -474,14 +556,14 @@ class PayoutController extends Controller
         }
 
         $checkAmountValidate = $this->checkAmountValidate($payout->amount, $payout->payout_currency_code, $payout->payout_method_id);
-        if (!$checkAmountValidate['status']) {
-            return $this->jsonError($checkAmountValidate['message'],200);
+        if (!is_array($checkAmountValidate) || empty($checkAmountValidate['status'])) {
+            return $this->jsonError($checkAmountValidate['message'] ?? 'This payout method is temporarily unavailable. Please try again later.',200);
         }
         $params = $payoutMethod->inputForm;
         $reqField = [];
 
-        foreach ($request as $k => $v) {
-            foreach ($params as $inKey => $inVal) {
+        foreach ($request->except('_token', '_method') as $k => $v) {
+            foreach (($params ?? []) as $inKey => $inVal) {
                 if ($k == $inVal->field_name) {
                     if ($inVal->type == 'file' && $request->hasFile($inKey)) {
                         try {
@@ -519,6 +601,10 @@ class PayoutController extends Controller
             $currencyInfo = collect($payoutCurrencies)->where('currency_symbol', $payout->payout_currency_code)->first();
         }
 
+        if (!$currencyInfo || empty($currencyInfo->conversion_rate)) {
+            return $this->jsonError('This payout currency is temporarily unavailable. Your balance has not been changed.', 200);
+        }
+
         $reqField['amount'] = [
             'field_name' => 'amount',
             'field_value' => currencyPosition($payout->amount / $currencyInfo->conversion_rate),
@@ -528,22 +614,23 @@ class PayoutController extends Controller
         if ($payoutMethod->code == 'paypal') {
             $reqField['recipient_type'] = [
                 'field_name' => 'receiver',
-                'validation' => $inVal->validation,
+                'validation' => $inVal->validation ?? 'nullable',
                 'field_value' => $request->recipient_type,
                 'type' => 'text',
             ];
         }
-        $user = Auth::user();
-
-        if ($user->{$payout->wallet_type} < $payout->net_amount_in_base_currency){
-            return $this->jsonError('Insufficient Balance to deducted',200);
+        try {
+            $payout = app(PayoutReservationService::class)->reserve($trx_id, $user->id, [
+                'information' => $reqField,
+            ]);
+        } catch (\DomainException | \InvalidArgumentException $exception) {
+            return $this->jsonError($exception->getMessage(), 200);
+        } catch (\Throwable $exception) {
+            Log::error('API payout could not be reserved.', ['exception' => $exception::class]);
+            return response()->json($this->withErrors('We could not confirm this payout. Check its status before trying again.'), 503);
         }
-        updateBalance($payout->user_id, $payout->net_amount_in_base_currency, 0,$payout->wallet_type);
-        $payout->information = $reqField;
-        $payout->status = 1;
 
         $this->userNotify($user, $payout); // send user notification
-        $payout->save();
         return $this->jsonSuccess([],'Payout generated successfully');
     }
 }

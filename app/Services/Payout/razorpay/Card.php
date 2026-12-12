@@ -5,7 +5,7 @@ namespace App\Services\Payout\razorpay;
 use App\Models\Payout;
 use App\Models\PayoutMethod;
 use App\Models\RazorpayContact;
-use App\Models\Transaction;
+use App\Services\PayoutReservationService;
 use Facades\App\Services\BasicCurl;
 
 class Card
@@ -143,18 +143,14 @@ class Card
                         if ($payout) {
                             if ($apiResponse->event == 'payout.processed' || $apiResponse->event == 'payout.updated') {
                                 if ($payout->status != 2) {
-                                    $transaction = new Transaction();
-                                    $transaction->amount = $payout->amount_in_base_currency;
-                                    $transaction->charge = $payout->charge_in_base_currency;
-                                    $payout->transactional()->save($transaction);
-                                    $payout->status = 2;
-                                    $payout->save();
+                                    app(PayoutReservationService::class)->complete($payout->id);
                                 }
                             } elseif ($apiResponse->event == 'payout.rejected' || $apiResponse->event == 'payout.failed') {
-                                $payout->status = 6;
-                                $payout->last_error = $apiResponse->payload->payout->entity->status_details->description ?? '';
-                                $payout->save();
-                                updateWallet($payout->user_id, $payout->currency_id, $payout->transfer_amount, 1);
+                                app(PayoutReservationService::class)->failAndRefund(
+                                    $payout->trx_id,
+                                    (int) $payout->user_id,
+                                    (string) ($apiResponse->payload->payout->entity->status_details->description ?? 'Razorpay payout failed.')
+                                );
                             }
                         }
                     }

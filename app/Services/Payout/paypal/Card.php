@@ -5,7 +5,7 @@ namespace App\Services\Payout\paypal;
 use App\Models\Payout;
 use App\Models\PayoutMethod;
 use App\Models\RazorpayContact;
-use App\Models\Transaction;
+use App\Services\PayoutReservationService;
 use Facades\App\Services\BasicCurl;
 
 class Card
@@ -76,17 +76,14 @@ class Card
                 if ($payout) {
                     if ($apiResponse->event_type == 'PAYMENT.PAYOUTSBATCH.SUCCESS' || $apiResponse->event_type == 'PAYMENT.PAYOUTS-ITEM.SUCCEEDED' || $apiResponse->event_type == 'PAYMENT.PAYOUTSBATCH.PROCESSING') {
                         if ($apiResponse->event_type != 'PAYMENT.PAYOUTSBATCH.PROCESSING') {
-                            $transaction = new Transaction();
-                            $transaction->amount = $payout->amount_in_base_currency;
-                            $transaction->charge = $payout->charge_in_base_currency;
-                            $payout->transactional()->save($transaction);
-                            $payout->status = 2;
-                            $payout->save();
+                            app(PayoutReservationService::class)->complete($payout->id);
                         }
                     } else {
-                        $payout->status = 6;
-                        $payout->last_error = $apiResponse->summary;
-                        $payout->save();
+                        app(PayoutReservationService::class)->failAndRefund(
+                            $payout->trx_id,
+                            (int) $payout->user_id,
+                            (string) ($apiResponse->summary ?? 'PayPal payout failed.')
+                        );
                     }
                 }
             }

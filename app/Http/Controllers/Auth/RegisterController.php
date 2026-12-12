@@ -16,6 +16,7 @@ use Illuminate\Validation\Rules\Password;
 use Illuminate\Http\Request;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Http\JsonResponse;
 use Facades\App\Services\Google\GoogleRecaptchaService;
 
@@ -151,49 +152,44 @@ class RegisterController extends Controller
         $this->validator($request->all())->validate();
 
         $user = $this->create($request->all());
-
-        $msg = [
-            'fullname' => $user->fullname,
-        ];
-        $action = [
-            'link' => route('admin.user.edit', $user->id),
-            'icon' => 'fas fa-user text-white',
-            'image' => getFile($user->image_driver, $user->image),
-            'name' => $user->fullname,
-        ];
-        $userAction = [
-            'link' => route('user.profile'),
-            'icon' => 'fas fa-user text-white',
-        ];
-
-        $currentDate = dateTime(Carbon::now());
-        $userMsg = [
-            'name' => $user->fullname,
-            'email' => $user->email,
-            'date' => $currentDate,
-        ];
-
-        $this->adminPushNotification('REGISTER_NEW_USER_NOTIFY_TO_ADMIN', $msg, $action);
-        $this->adminFirebasePushNotification(
-            'REGISTER_NEW_USER_NOTIFY_TO_ADMIN',
-            $msg,
-            route('admin.user.edit', $user->id)
-        );
-        $this->adminMail('REGISTER_NEW_USER_NOTIFY_TO_ADMIN', $msg);
-
-        $this->userPushNotification($user, 'REGISTER_CONFIRMATION', $userMsg, $userAction);
-        $this->userFirebasePushNotification(
-            $user,
-            'REGISTER_CONFIRMATION',
-            $userMsg,
-            route('user.profile')
-        );
-        $this->sendMailSms($user, 'REGISTER_CONFIRMATION', $userMsg);
-
         $this->guard()->login($user);
 
-        if ($response = $this->registered($request, $user)) {
-            return $response;
+        try {
+            $this->registered($request, $user);
+        } catch (\Throwable $exception) {
+            Log::warning('Registration activity metadata could not be saved.', [
+                'exception' => $exception::class,
+            ]);
+        }
+
+        try {
+            $msg = ['fullname' => $user->fullname];
+            $adminAction = [
+                'link' => route('admin.user.edit', $user->id),
+                'icon' => 'fas fa-user text-white',
+                'image' => getFile($user->image_driver, $user->image),
+                'name' => $user->fullname,
+            ];
+            $userAction = [
+                'link' => route('user.profile'),
+                'icon' => 'fas fa-user text-white',
+            ];
+            $userMsg = [
+                'name' => $user->fullname,
+                'email' => $user->email,
+                'date' => dateTime(Carbon::now()),
+            ];
+
+            $this->adminPushNotification('REGISTER_NEW_USER_NOTIFY_TO_ADMIN', $msg, $adminAction);
+            $this->adminFirebasePushNotification('REGISTER_NEW_USER_NOTIFY_TO_ADMIN', $msg, route('admin.user.edit', $user->id));
+            $this->adminMail('REGISTER_NEW_USER_NOTIFY_TO_ADMIN', $msg);
+            $this->userPushNotification($user, 'REGISTER_CONFIRMATION', $userMsg, $userAction);
+            $this->userFirebasePushNotification($user, 'REGISTER_CONFIRMATION', $userMsg, route('user.profile'));
+            $this->sendMailSms($user, 'REGISTER_CONFIRMATION', $userMsg);
+        } catch (\Throwable $exception) {
+            Log::warning('Registration notifications could not be sent.', [
+                'exception' => $exception::class,
+            ]);
         }
 
         if ($request->ajax()) {
@@ -207,35 +203,34 @@ class RegisterController extends Controller
 
     protected function registered(Request $request, $user)
     {
-        $user->last_login = Carbon::now();
-        $user->last_seen = Carbon::now();
-        $user->two_fa_verify = ($user->two_fa == 1) ? 0 : 1;
-        $user->save();
+        try {
+            $user->last_login = Carbon::now();
+            $user->last_seen = Carbon::now();
+            $user->two_fa_verify = ($user->two_fa == 1) ? 0 : 1;
+            $user->save();
 
-        $info = @json_decode(json_encode(getIpInfo()), true);
-        $ul['user_id'] = $user->id;
+            $info = @json_decode(json_encode(getIpInfo()), true);
+            $ul = [
+                'user_id' => $user->id,
+                'longitude' => !empty($info['long']) ? implode(',', $info['long']) : null,
+                'latitude' => !empty($info['lat']) ? implode(',', $info['lat']) : null,
+                'country_code' => !empty($info['code']) ? implode(',', $info['code']) : null,
+                'location' => !empty($info['city'])
+                    ? implode(',', $info['city']) . ' - ' . @implode(',', @$info['area']) . ' - ' . @implode(',', $info['country']) . ' - ' . @implode(',', $info['code'])
+                    : null,
+                'country' => !empty($info['country']) ? @implode(',', @$info['country']) : null,
+                'ip_address' => UserSystemInfo::get_ip(),
+                'browser' => UserSystemInfo::get_browsers(),
+                'os' => UserSystemInfo::get_os(),
+                'get_device' => UserSystemInfo::get_device(),
+            ];
 
-        $ul['longitude'] = !empty(@$info['long']) ? implode(',', $info['long']) : null;
-        $ul['latitude'] = !empty(@$info['lat']) ? implode(',', $info['lat']) : null;
-        $ul['country_code'] = !empty(@$info['code']) ? implode(',', $info['code']) : null;
-        $ul['location'] = !empty(@$info['city'])
-            ? implode(',', $info['city']) .
-                ' - ' .
-                @implode(',', @$info['area']) .
-                '- ' .
-                @implode(',', $info['country']) .
-                ' - ' .
-                @implode(',', $info['code']) .
-                ' '
-            : null;
-        $ul['country'] = !empty(@$info['country']) ? @implode(',', @$info['country']) : null;
-
-        $ul['ip_address'] = UserSystemInfo::get_ip();
-        $ul['browser'] = UserSystemInfo::get_browsers();
-        $ul['os'] = UserSystemInfo::get_os();
-        $ul['get_device'] = UserSystemInfo::get_device();
-
-        UserLogin::create($ul);
+            UserLogin::create($ul);
+        } catch (\Throwable $exception) {
+            Log::warning('Registration activity metadata could not be recorded.', [
+                'exception' => $exception::class,
+            ]);
+        }
     }
 
     protected function guard()

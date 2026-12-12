@@ -381,9 +381,15 @@ if (!function_exists('removeHyphenInString')) {
 
 function updateBalance($user_id, $amount, $action = 0,$balance_type = 'balance')
 {
-    $user = User::where('id', $user_id)->firstOr(function () {
-        throw new \Exception('User not found!');
-    });
+    if (!in_array($balance_type, ['balance', 'interest_balance'], true)) {
+        throw new \InvalidArgumentException('Unsupported wallet type.');
+    }
+
+    if (!is_numeric($amount) || !is_finite((float) $amount) || $amount < 0 || !in_array((int) $action, [0, 1], true)) {
+        throw new \InvalidArgumentException('Invalid wallet adjustment.');
+    }
+
+    $user = User::where('id', $user_id)->firstOrFail();
 
 
     if ($action == 1) { //add money
@@ -392,7 +398,7 @@ function updateBalance($user_id, $amount, $action = 0,$balance_type = 'balance')
 
     } elseif ($action == 0) { //deduct money
         if ($amount > $user->{$balance_type}) {
-            return back()->with('error', 'Insufficient Balance to deducted.');
+            throw new \DomainException('Insufficient balance.');
         }
 
         $balance = $user->{$balance_type} - $amount;
