@@ -15,6 +15,7 @@ use Google\Auth\Middleware\AuthTokenMiddleware;
 use GuzzleHttp\Client;
 use GuzzleHttp\HandlerStack;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Log;
 use Facades\App\Services\BasicCurl;
 use Facades\App\Services\SMS\BaseSmsService;
 
@@ -556,7 +557,14 @@ trait Notify
         $admins = Admin::all();
         foreach ($admins as $admin) {
             $message = str_replace("[[name]]", $admin->username, $message);
-            Mail::to($admin)->queue(new SendMail($email_from, $subject, $message));
+            try {
+                Mail::to($admin)->queue(new SendMail($email_from, $subject, $message));
+            } catch (\Throwable $exception) {
+                Log::warning('Admin notification email could not be queued.', [
+                    'template_key' => $templateKey,
+                    'exception' => $exception::class,
+                ]);
+            }
         }
     }
 }
