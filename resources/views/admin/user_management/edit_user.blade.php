@@ -317,12 +317,6 @@
 @push('script')
     <script>
         $(document).ready(function () {
-            $('.delete-btn').prop('disabled', true);
-            $('#deleteAccountCheckbox').on('change', function() {
-                let checkboxValue = $(this).prop('checked');
-                $('.delete-btn').prop('disabled', !checkboxValue);
-            });
-
             HSCore.components.HSTomSelect.init('.js-select', {
                 maxOptions: 250
             })

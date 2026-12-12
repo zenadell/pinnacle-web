@@ -30,6 +30,7 @@ use Illuminate\Support\Facades\Mail;
 use App\Mail\SendMail;
 use App\Exports\ReportExport;
 use Maatwebsite\Excel\Facades\Excel;
+use Throwable;
 
 class UsersController extends Controller
 {
@@ -199,16 +200,25 @@ class UsersController extends Controller
 
     public function deleteMultiple(Request $request)
     {
-        if ($request->strIds == null) {
-            session()->flash('error', 'You do not select User.');
-            return response()->json(['error' => 1]);
-        } else {
-            User::whereIn('id', $request->strIds)->get()->map(function ($user) {
-                UserAllRecordDeleteJob::dispatch($user);
-                $user->forceDelete();
+        $request->validate([
+            'strIds' => ['required', 'array', 'min:1'],
+            'strIds.*' => ['required', 'integer', 'exists:users,id'],
+            'confirm_delete' => ['accepted'],
+        ]);
+
+        try {
+            User::withTrashed()->whereIn('id', $request->input('strIds'))->get()->each(function ($user) {
+                UserAllRecordDeleteJob::dispatchSync($user);
             });
+
             session()->flash('success', 'User has been deleted successfully');
             return response()->json(['success' => 1]);
+        } catch (Throwable $exception) {
+            report($exception);
+            return response()->json([
+                'error' => 1,
+                'message' => 'A selected account could not be deleted. Review the user list before retrying.',
+            ], 500);
         }
     }
 
@@ -524,17 +534,21 @@ class UsersController extends Controller
 
     public function userDelete(Request $request, $id)
     {
+        $request->validate([
+            'confirm_delete' => ['accepted'],
+        ]);
+
         try {
-            $user = User::where('id', $id)->firstOr(function () {
+            $user = User::withTrashed()->where('id', $id)->firstOr(function () {
                 throw new \Exception('User not found!');
             });
 
-            UserAllRecordDeleteJob::dispatch($user);
-            $user->forceDelete();
+            UserAllRecordDeleteJob::dispatchSync($user);
             return redirect()->route('admin.users')->with('success', 'User Account Deleted Successfully.');
 
-        } catch (\Exception $exp) {
-            return back()->with('error', $exp->getMessage());
+        } catch (Throwable $exception) {
+            report($exception);
+            return back()->with('error', 'The account could not be fully deleted. No partial account deletion was saved.');
         }
     }
 

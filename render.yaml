@@ -6,13 +6,16 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    healthCheckPath: /
+    healthCheckPath: /healthz
     envVars:
       - key: APP_NAME
         value: Pinnacle
       - key: APP_ENV
         value: production
       - key: APP_DEBUG
+        value: "false"
+      # Set to "true" in Render to show the suspension page; set back to "false" to reopen the site.
+      - key: SITE_SUSPENDED
         value: "false"
       - key: APP_KEY
         sync: false

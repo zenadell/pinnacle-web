@@ -12,10 +12,16 @@
                 @csrf
                 <div class="modal-body">
                     @lang('Do you want to delete all selected user data?')
+                    <div class="form-check mt-3">
+                        <input class="form-check-input" type="checkbox" id="confirmMultipleUserDelete">
+                        <label class="form-check-label" for="confirmMultipleUserDelete">
+                            @lang('I understand this permanently deletes the selected accounts and their data.')
+                        </label>
+                    </div>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-white" data-bs-dismiss="modal">@lang('Close')</button>
-                    <button type="submit" class="btn btn-primary delete-multiple">@lang('Confirm')</button>
+                    <button type="submit" class="btn btn-danger delete-multiple" disabled>@lang('Delete permanently')</button>
                 </div>
             </form>
         </div>

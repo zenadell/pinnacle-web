@@ -459,6 +459,15 @@
                 }
             });
 
+            $(document).on('change', '#confirmMultipleUserDelete', function () {
+                $('.delete-multiple').prop('disabled', !this.checked);
+            });
+
+            $('#userDeleteMultipleModal').on('hidden.bs.modal', function () {
+                $('#confirmMultipleUserDelete').prop('checked', false);
+                $('.delete-multiple').prop('disabled', true);
+            });
+
             $(document).on('click', '.delete-multiple', function (e) {
                 e.preventDefault();
                 let all_value = [];
@@ -466,16 +475,24 @@
                     all_value.push($(this).attr('data-id'));
                 });
                 let strIds = all_value;
+                if (strIds.length === 0 || !$('#confirmMultipleUserDelete').is(':checked')) {
+                    alert('Select at least one user and confirm permanent deletion.');
+                    return;
+                }
                 $.ajax({
                     headers: {
                         'X-CSRF-TOKEN': $('meta[name="csrf-token"]').attr('content')
                     },
                     url: "{{ route('admin.user.delete.multiple') }}",
-                    data: {strIds: strIds},
+                    data: {strIds: strIds, confirm_delete: 1},
                     datatType: 'json',
                     type: "post",
                     success: function (data) {
                         location.reload();
+                    },
+                    error: function (xhr) {
+                        let message = xhr.responseJSON && xhr.responseJSON.message;
+                        alert(message || 'The selected accounts could not be deleted. Please review the user list.');
                     },
                 });
             });

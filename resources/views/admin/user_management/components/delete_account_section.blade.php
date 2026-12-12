@@ -1,51 +1,43 @@
 <div id="deleteAccountSection" class="card">
     <div class="card-header">
-        <h2 class="card-title h4">@lang("Delete your account")</h2>
+        <h2 class="card-title h4">@lang('Permanently delete account')</h2>
     </div>
     <div class="card-body">
-        <p class="card-text">@lang("When you delete your account, you lose access to Front account
-            services, and we permanently delete your personal data. You can cancel the deletion for
-            14 days.")</p>
-
-        <div class="mb-4">
-            <div class="form-check">
-                <input class="form-check-input delete-checkbox" type="checkbox" id="deleteAccountCheckbox">
-                <label class="form-check-label" for="deleteAccountCheckbox">
-                    @lang("Confirm that I want to delete my account.")
-                </label>
-            </div>
-        </div>
-
-        <div class="d-flex justify-content-start gap-3">
-            <button type="submit" class="btn btn-danger delete-btn" data-bs-toggle="modal" data-bs-target="#deleteModal">@lang("Delete")
-            </button>
-        </div>
+        <p class="card-text">
+            @lang('This permanently removes the user, their account records, support tickets, and uploaded profile and ticket files. This action cannot be undone.')
+        </p>
+        <button type="button" class="btn btn-danger" data-bs-toggle="modal" data-bs-target="#deleteModal">
+            @lang('Delete account and data')
+        </button>
     </div>
 </div>
 
-
-<!-- Modal -->
-<div class="modal fade" id="deleteModal" tabindex="-1" role="dialog" aria-labelledby="deleteModalLabel" data-bs-backdrop="static"
-     aria-hidden="true">
+<div class="modal fade" id="deleteModal" tabindex="-1" role="dialog" aria-labelledby="deleteModalLabel" data-bs-backdrop="static" aria-hidden="true">
     <div class="modal-dialog" role="document">
         <div class="modal-content">
             <div class="modal-header">
-                <h3 class="modal-title" id="deleteModalLabel"><i
-                        class="fa-light fa-square-check"></i> @lang('Confirmation')</h3>
-                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                <h3 class="modal-title" id="deleteModalLabel">
+                    <i class="fa-light fa-square-check"></i> @lang('Confirm permanent deletion')
+                </h3>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="@lang('Close')"></button>
             </div>
             <form action="{{ route('admin.user.delete', $user->id) }}" method="post">
                 @csrf
                 @method('delete')
                 <div class="modal-body">
-                    @lang('Are you sure delete this user ?')
+                    <p>{{ __('Delete :email and all account data? This cannot be undone.', ['email' => $user->email]) }}</p>
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="confirm_delete" value="1" id="confirmDeleteUser" required>
+                        <label class="form-check-label" for="confirmDeleteUser">
+                            @lang('I understand. Permanently delete this account.')
+                        </label>
+                    </div>
                 </div>
                 <div class="modal-footer">
-                    <button type="button" class="btn btn-white" data-bs-dismiss="modal">@lang('Close')</button>
-                    <button type="submit" class="btn btn-primary">@lang('Confirm')</button>
+                    <button type="button" class="btn btn-white" data-bs-dismiss="modal">@lang('Cancel')</button>
+                    <button type="submit" class="btn btn-danger">@lang('Delete permanently')</button>
                 </div>
             </form>
         </div>
     </div>
 </div>
-<!-- End Modal -->

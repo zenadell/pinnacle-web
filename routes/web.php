@@ -32,6 +32,8 @@ use App\Http\Controllers\TwoFaSecurityController;
 */
 
 
+Route::get('/healthz', static fn () => response('OK', 200))->name('healthz');
+
 $basicControl = basicControl();
 Route::get('language/{locale?}', [FrontendController::class, 'language'])->name('language');
 
